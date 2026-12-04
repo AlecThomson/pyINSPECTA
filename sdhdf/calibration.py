@@ -342,6 +342,14 @@ def gain_elevation_curves(path: str | Path | None = None) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _nearest_curves(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
+    """The curve nearest in time to ``mjd`` at each frequency, by frequency."""
+    nearest = curves.loc[
+        (curves["mjd"] - mjd).abs().groupby(curves["frequency"]).idxmin()
+    ]
+    return nearest.sort_values("frequency")
+
+
 def relative_gain(
     elevation: NDArray[np.float64],
     frequency: Quantity,
@@ -350,9 +358,9 @@ def relative_gain(
 ) -> NDArray[np.float64]:
     """Dish gain relative to its peak, from the curves nearest in time to ``mjd``.
 
-    Each curve is held at its end values outside its elevation range, and
-    curves are interpolated linearly in frequency, held flat beyond the
-    lowest and highest.
+    Curves are extrapolated beyond their fitted elevation ranges, and
+    interpolated linearly in frequency, held flat beyond the lowest and
+    highest.
 
     Args:
         elevation (NDArray): Elevations in degrees.
@@ -364,17 +372,28 @@ def relative_gain(
         NDArray: Relative gain (elevation, frequency).
     """
     elevation = np.atleast_1d(np.asarray(elevation, dtype=float))
-    nodes: list[float] = []
-    gains = []
-    for node in sorted(set(curves["frequency"])):
-        group = curves[curves["frequency"] == node]
-        curve = group.iloc[int(np.argmin(np.abs(group["mjd"].to_numpy() - mjd)))]
-        clipped = np.clip(elevation, curve["elevation_min"], curve["elevation_max"])
-        nodes.append(float(node))
-        gains.append(np.polynomial.polynomial.polyval(clipped, curve["coefficients"]))
-    by_elevation = np.array(gains).T
+    nearest = _nearest_curves(curves, mjd)
+    by_elevation = np.array(
+        [
+            np.polynomial.polynomial.polyval(elevation, coefficients)
+            for coefficients in nearest["coefficients"]
+        ]
+    ).T
     target = np.atleast_1d(frequency.to_value(u.MHz))
+    nodes = nearest["frequency"].to_numpy(dtype=float)
     return np.array([np.interp(target, nodes, row) for row in by_elevation])
+
+
+def _warn_outside_fit(elevation: xr.DataArray, gain: xr.DataArray, what: str) -> None:
+    low, high = gain.attrs["fitted_elevation"]
+    values = np.ravel(elevation.to_numpy())
+    outside = values[(values < low) | (values > high)]
+    if outside.size:
+        logger.warning(
+            f"{what} at elevation {float(outside[0]):.1f} deg is outside the "
+            f"{low:.0f}-{high:.0f} deg the gain-elevation curves were fitted over; "
+            "they are extrapolated"
+        )
 
 
 def _elevation(ds: xr.Dataset) -> xr.DataArray:
@@ -454,11 +473,15 @@ def scan_flux_scale(
     curves = gain_elevation_curves(None if gain_elevation is True else gain_elevation)
     elevation = float(np.mean([float(_elevation(scan).mean()) for scan in scans]))
     grid = np.arange(0, 90.5, 0.5)
+    nearest = _nearest_curves(curves, scan_mjd)
+    fitted = [nearest["elevation_min"].max(), nearest["elevation_max"].min()]
     gain = xr.DataArray(
         relative_gain(grid, frequency, scan_mjd, curves),
         dims=("elevation", "frequency"),
         coords={"elevation": grid, "frequency": peak["frequency"]},
+        attrs={"fitted_elevation": [float(x) for x in fitted]},
     )
+    _warn_outside_fit(xr.DataArray(elevation), gain, source.name)
     at_calibrator = gain.interp(elevation=elevation)
     logger.info(
         f"{source.name} at elevation {elevation:.1f} deg, relative gain "
@@ -892,7 +915,10 @@ def apply_flux_calibration(
     calibrated = data * scale.sel(polarisation=data["polarisation"])
     if "relative_gain" in solution:
         gain = interp_frequency(solution["relative_gain"], astronomy["frequency"])
-        calibrated = calibrated / gain.interp(elevation=_elevation(astronomy))
+        elevation = _elevation(astronomy)
+        if "fitted_elevation" in solution["relative_gain"].attrs:
+            _warn_outside_fit(elevation, solution["relative_gain"], "The data")
+        calibrated = calibrated / gain.interp(elevation=elevation)
     calibrated = calibrated.astype(astronomy["data"].dtype)
     attrs = {**astronomy["data"].attrs, "units": unit}
     for key in ("UNIT", "unit"):
@@ -959,7 +985,7 @@ def system_power(
 
     Each observation is compared with the most recent of the previous
     ``lookback`` observations of the band that covers the same sky, such as
-    a neighbouring survey scan or a repeated track, pointing by pointing.
+    a neighbouring science target scan or a repeated track, pointing by pointing.
     Steps already counted in between are divided out. Without any overlap,
     the start of the observation is compared with the end of the previous
     one, which is only reliable when they are close in time, on the sky and
