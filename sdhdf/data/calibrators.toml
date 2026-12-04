@@ -1,0 +1,32 @@
+# Built-in calibrator sky model. User sky models use the same format.
+#
+# [[source]]
+# name = "PKS 1934-638"
+# aliases = ["1934-638"]             # other names it is looked up by
+# ra = "19:39:25.026"                # hours
+# dec = "-63:42:45.63"               # degrees
+#
+# [[source.flux]]                    # any number of epochs
+# reference_frequency = "1 MHz"
+# log_coefficients = [...]           # log10(S/Jy) = sum c_i log10(nu/reference_frequency)^i
+# # coefficients = [...]             # or S/Jy = sum c_i (nu/reference_frequency)^i
+# mjd = 55613.3                      # optional: epoch of the model, the nearest is used
+# reference = "..."
+#
+# [source.polarisation]              # optional
+# reference_frequency = "943.5 MHz"  # fraction and angle are given at this frequency
+# fraction = 0.15
+# angle = "151.5 deg"
+# rotation_measure = "3.3 rad / m2"  # optional
+# reference = "..."
+
+[[source]]
+name = "PKS 1934-638"
+aliases = ["1934-638", "J1939-6342"]
+ra = "19:39:25.026"
+dec = "-63:42:45.63"
+
+[[source.flux]]
+reference_frequency = "1 MHz"
+log_coefficients = [-30.7667, 26.4908, -7.0977, 0.605334]
+reference = "Reynolds 1994, ATNF Technical Document AT/39.3/040"
