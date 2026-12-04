@@ -320,7 +320,7 @@ class SubBand:
 
         Args:
             solution (xr.Dataset): Result of
-                :func:`sdhdf.calibration.noise_diode_flux` for this band.
+                :func:`sdhdf.calibration.measure_noise_diode_flux` for this band.
             unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to 0.5.
@@ -353,7 +353,7 @@ class SubBand:
     ) -> SubBand:
         """Convert flux-calibrated data to IAU Stokes I, Q, U and V.
 
-        See :func:`sdhdf.polarisation.stokes_parameters`. The phase between
+        See :func:`sdhdf.polarisation.convert_to_stokes`. The phase between
         the receptors comes from the band's own diode signal, or from the
         diode at calibration when the diode was off.
 
@@ -364,24 +364,24 @@ class SubBand:
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
             leakage (xr.DataArray, optional): Instrumental polarisation from
-                :func:`sdhdf.polarisation.instrumental_polarisation`.
+                :func:`sdhdf.polarisation.measure_leakage`.
             angle_offset (Quantity, optional): Polarisation angle error to
                 remove, e.g. the median ``offset`` from
-                :func:`sdhdf.polarisation.angle_offsets`. Defaults to 0 deg.
+                :func:`sdhdf.polarisation.measure_angle_offsets`. Defaults to 0 deg.
 
         Returns:
             SubBand: The band in Stokes parameters.
         """
-        counts = calibration.observation_diode_counts(
+        counts = calibration.select_diode_counts(
             self.calibrator_dataset, solution, diode
         )
         if counts is None:
             counts = solution["counts"]
         ds = self.astronomy_dataset
-        phase = polarisation.xy_phase(counts, ds["frequency"])
+        phase = polarisation.measure_xy_phase(counts, ds["frequency"])
         return replace(
             self,
-            astronomy_dataset=polarisation.stokes_parameters(
+            astronomy_dataset=polarisation.convert_to_stokes(
                 ds, phase, feed_angle - angle_offset, leakage
             ),
         )
@@ -621,7 +621,7 @@ class SDHDF:
 
         Args:
             solutions (Mapping): Solution for each (beam label, band label),
-                e.g. from :func:`sdhdf.calibration.scan_flux_scales`.
+                e.g. from :func:`sdhdf.calibration.solve_flux_scales`.
             unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to 0.5.
@@ -696,10 +696,10 @@ class SDHDF:
             diode (bool, optional): Override whether the diode was on.
             leakage (xr.DataArray, optional): Instrumental polarisation over
                 all bands, from
-                :func:`sdhdf.polarisation.instrumental_polarisation`.
+                :func:`sdhdf.polarisation.measure_leakage`.
             angle_offset (Quantity, optional): Polarisation angle error to
                 remove, e.g. the median ``offset`` from
-                :func:`sdhdf.polarisation.angle_offsets`. Defaults to 0 deg.
+                :func:`sdhdf.polarisation.measure_angle_offsets`. Defaults to 0 deg.
 
         Returns:
             SDHDF: The copy in Stokes parameters.
@@ -735,7 +735,7 @@ class SDHDF:
         """Remove ionospheric Faraday rotation from Stokes data.
 
         The rotation measure is computed once per beam along the dish's line
-        of sight (:func:`sdhdf.polarisation.ionospheric_rotation_measure`).
+        of sight (:func:`sdhdf.polarisation.compute_ionospheric_rotation_measure`).
 
         Args:
             location (EarthLocation): The telescope.
@@ -747,7 +747,7 @@ class SDHDF:
             SDHDF: The corrected copy.
         """
         rms = {
-            beam.label: polarisation.ionospheric_rotation_measure(
+            beam.label: polarisation.compute_ionospheric_rotation_measure(
                 beam.subbands[0].astronomy_dataset,
                 location,
                 iono_model_name,
@@ -928,7 +928,7 @@ class SDHDF:
         )
 
     def decimate(
-        self, bins: float | int, axis: str = "frequency", use_median: bool = False
+        self, bins: float, axis: str = "frequency", use_median: bool = False
     ) -> SDHDF:
         """Average along one axis. Prefer :meth:`average`.
 

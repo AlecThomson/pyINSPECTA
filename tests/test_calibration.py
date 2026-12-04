@@ -96,7 +96,7 @@ def make_cold_sky(diode_jy=1.4, gain=100.0):
 
 def test_scan_offsets():
     scan = make_scan((0.0, 1.0), across=2.0)
-    along, across, direction = calibration.scan_offsets(scan, SOURCE.position)
+    along, across, direction = calibration.compute_scan_offsets(scan, SOURCE.position)
     assert direction == pytest.approx([0, 1], abs=1e-3)
     assert along[[0, -1]] == pytest.approx([-60, 60], abs=0.01)
     assert np.median(across) == pytest.approx(2.0, abs=0.01)
@@ -133,7 +133,7 @@ def test_cross_scan_peak_corrects_pointing():
     )
     # Each arm misses the source, so sees less than the peak
     assert first["amplitude"].sel(polarisation="AA").to_numpy().max() < 990
-    peak = calibration.cross_scan_peak(first, second)
+    peak = calibration.measure_cross_scan_peak(first, second)
     assert peak["peak"].sel(polarisation="AA").to_numpy() == pytest.approx(
         1000, rel=3e-3
     )
@@ -147,17 +147,17 @@ def test_cross_scan_peak_corrects_pointing():
 def test_parallel_arms():
     first = calibration.fit_cross_scan(make_scan((1.0, 0.0)), SOURCE.position)
     with pytest.raises(ValueError, match="parallel"):
-        calibration.cross_scan_peak(first, first)
+        calibration.measure_cross_scan_peak(first, first)
 
 
 def test_noise_diode_counts():
-    counts = calibration.noise_diode_counts(make_cold_sky(diode_jy=1.4))
+    counts = calibration.measure_noise_diode_counts(make_cold_sky(diode_jy=1.4))
     assert counts.sel(polarisation="AA").to_numpy() == pytest.approx(140)
     assert counts.sel(polarisation="BB").to_numpy() == pytest.approx(112)
 
 
 def test_noise_diode_flux():
-    solution = calibration.noise_diode_flux(
+    solution = calibration.measure_noise_diode_flux(
         make_scan((1.0, 0.0), (1.0, 1.0)),
         make_scan((0.0, 1.0), (1.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
@@ -173,7 +173,7 @@ def test_noise_diode_flux():
 
 
 def _solution():
-    return calibration.noise_diode_flux(
+    return calibration.measure_noise_diode_flux(
         make_scan((1.0, 0.0)),
         make_scan((0.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
@@ -250,11 +250,11 @@ def test_diode_off_despite_calibrator_data():
 
 def test_assume_is_required():
     with pytest.raises(TypeError):
-        calibration.noise_diode_flux(  # type: ignore[call-arg]
+        calibration.measure_noise_diode_flux(  # type: ignore[call-arg]
             make_scan((1.0, 0.0)), make_scan((0.0, 1.0)), make_cold_sky(), SOURCE
         )
     with pytest.raises(ValueError, match="assume"):
-        calibration.noise_diode_flux(
+        calibration.measure_noise_diode_flux(
             make_scan((1.0, 0.0)),
             make_scan((0.0, 1.0)),
             make_cold_sky(),
@@ -274,7 +274,7 @@ def test_gain_change_between_calibrator_and_reference(caplog):
     cold["off"][:] = 500.0
     cold["on"] = cold["off"] + (make_cold_sky(diode_jy=1.4)["on"] - 1000.0)
 
-    gain = calibration.noise_diode_flux(
+    gain = calibration.measure_noise_diode_flux(
         *scans, cold, SOURCE, assume="gain", gain_elevation=False
     )
     assert "Off-source power differs" in caplog.text
@@ -285,7 +285,7 @@ def test_gain_change_between_calibrator_and_reference(caplog):
         0.7, rel=5e-3
     )
 
-    tsys = calibration.noise_diode_flux(
+    tsys = calibration.measure_noise_diode_flux(
         *scans, cold, SOURCE, assume="system_temperature", gain_elevation=False
     )
     assert tsys["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
@@ -327,7 +327,7 @@ def test_system_power():
         _observation("b", 61061.01, 100.0),
         _observation("c", 61061.02, 50.0),
     ]
-    table = calibration.system_power(observations)
+    table = calibration.measure_system_power(observations)
     assert table["file"].tolist() == ["a", "b", "c"]
     assert table["AA_step"].isna().tolist() == [True, False, False]
     assert table["AA_step"].iloc[2] == pytest.approx(0.5, rel=1e-2)
@@ -344,7 +344,7 @@ def test_system_power_ignores_sky_along_repeated_sweeps():
         _observation("a", 61061.0, 100.0, gradient=5.0),
         _observation("b", 61061.01, 100.0, gradient=5.0),
     ]
-    table = calibration.system_power(observations)
+    table = calibration.measure_system_power(observations)
     assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
     assert not table["gain_step"].any()
 
@@ -356,7 +356,7 @@ def test_system_power_looks_back_for_overlap():
         _observation("b", 61061.01, 130.0, across=600.0),
         _observation("c", 61061.02, 50.0),
     ]
-    table = calibration.system_power(observations)
+    table = calibration.measure_system_power(observations)
     assert table["step_method"].tolist()[1:] == ["edges", "overlap"]
     assert table["reference"].iloc[2] == "a"
     total = table["AA_step"].iloc[1] * table["AA_step"].iloc[2]
@@ -368,23 +368,23 @@ def test_system_power_crossing_arms_use_edges():
         _observation("a", 61061.0, 100.0),
         _observation("b", 61061.01, 50.0, direction=(0.0, 1.0)),
     ]
-    table = calibration.system_power(observations)
+    table = calibration.measure_system_power(observations)
     assert table["step_method"].iloc[1] == "edges"
     assert table["AA_step"].iloc[1] == pytest.approx(0.5, rel=1e-2)
 
 
 def test_system_power_real_file():
     obs = SDHDF.from_file(data_path("sdhdf_v4.0.hdf"))
-    table = calibration.system_power([obs])
+    table = calibration.measure_system_power([obs])
     assert len(table) == len(obs.subbands)
     assert not table["gain_step"].any()
 
 
 def test_gain_elevation_curves():
-    curves = calibration.gain_elevation_curves()
+    curves = calibration.load_gain_elevation_curves()
     assert set(curves["frequency"]) == {1408, 3100, 3200, 3968}
     # The October 2023 1408 MHz curve peaks near 65 deg
-    gain = calibration.relative_gain(
+    gain = calibration.compute_relative_gain(
         np.array([20.0, 40.0, 65.0]), [1000, 1408] * u.MHz, 60219, curves
     )
     assert gain[2] == pytest.approx(1.0, abs=1e-3)
@@ -400,7 +400,7 @@ def test_gain_elevation_warns_outside_fit(tmp_path, caplog):
         '[[curve]]\nfrequency = "1400 MHz"\ndate = "2025-01-01"\n'
         "elevation_range = [45, 85]\ncoefficients = [0.4, 0.01]\n"
     )
-    solution = calibration.scan_flux_scale(
+    solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0), elevation=40.0),
         make_scan((0.0, 1.0), seed=2, elevation=40.0),
         SOURCE,
@@ -422,7 +422,7 @@ def _linear_curve(tmp_path):
 
 
 def test_scan_flux_scale():
-    solution = calibration.scan_flux_scale(
+    solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0)),
         make_scan((0.0, 1.0), seed=2),
         SOURCE,
@@ -440,7 +440,7 @@ def test_scan_flux_scale():
 def test_gain_elevation_correction(tmp_path):
     # Dish gain 0.8 at the calibrator's 40 deg and 1.0 at the target's 60 deg
     curve = _linear_curve(tmp_path)
-    solution = calibration.scan_flux_scale(
+    solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0), gain=80.0, elevation=40.0),
         make_scan((0.0, 1.0), gain=80.0, seed=2, elevation=40.0),
         SOURCE,
@@ -454,7 +454,7 @@ def test_gain_elevation_correction(tmp_path):
 
 def test_missing_elevation():
     with pytest.raises(ValueError, match="ELEVATION_ANGLE"):
-        calibration.scan_flux_scale(
+        calibration.solve_flux_scale(
             make_scan((1.0, 0.0)).drop_vars("ELEVATION_ANGLE"),
             make_scan((0.0, 1.0), seed=2),
             SOURCE,
@@ -532,7 +532,7 @@ def _sdhdf(ds):
 
 
 def test_calibrate_sdhdf():
-    solutions = calibration.scan_flux_scales(
+    solutions = calibration.solve_flux_scales(
         _sdhdf(make_scan((1.0, 0.0))),
         _sdhdf(make_scan((0.0, 1.0), seed=2)),
         SOURCE,
@@ -567,7 +567,7 @@ def test_to_stokes_sdhdf():
         first.metadata,
         [Beam("beam_0", [SubBand("band_0", "beam_0", _target(), make_cold_sky())])],
     )
-    solutions = calibration.scan_flux_scales(first, second, SOURCE, cold_sky=cold_sky)
+    solutions = calibration.solve_flux_scales(first, second, SOURCE, cold_sky=cold_sky)
     target = _target().assign_coords(
         PARALLACTIC_ANGLE=("time", np.zeros(_target().sizes["time"]))
     )

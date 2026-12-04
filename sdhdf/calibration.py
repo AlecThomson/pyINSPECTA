@@ -1,7 +1,7 @@
 """Flux calibration from cross scans of calibrators and a switched noise diode.
 
 A cross scan (two arms through a calibrator with a known flux density) gives
-Jy per count, valid while the gain stays the same. :func:`system_power` finds
+Jy per count, valid while the gain stays the same. :func:`measure_system_power` finds
 where the gain changed, and :func:`transfer_flux_scale` carries the scale
 across those steps. The noise diode's on - off signal, measured with the same
 gain, expresses the diode in Jy, so observations with the diode on track
@@ -71,7 +71,7 @@ def _pointing(ds: xr.Dataset) -> SkyCoord:
     )
 
 
-def scan_offsets(
+def compute_scan_offsets(
     ds: xr.Dataset, position: SkyCoord
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """Offsets of each integration from ``position``, along and across the scan.
@@ -124,7 +124,7 @@ def fit_cross_scan(
         units, ``centre`` and ``fwhm`` (frequency) in arcmin. The scan
         geometry is kept in the attributes.
     """
-    along, across, direction = scan_offsets(ds, position)
+    along, across, direction = compute_scan_offsets(ds, position)
     data = np.asarray(
         ds["data"]
         .isel(bin=0)
@@ -221,7 +221,7 @@ def fit_cross_scan(
     )
 
 
-def cross_scan_peak(first: xr.Dataset, second: xr.Dataset) -> xr.Dataset:
+def measure_cross_scan_peak(first: xr.Dataset, second: xr.Dataset) -> xr.Dataset:
     """Peak beam response from two arms of a cross scan.
 
     The two arms' beam centres locate the source. Each arm's amplitude is
@@ -284,7 +284,7 @@ def cross_scan_peak(first: xr.Dataset, second: xr.Dataset) -> xr.Dataset:
     )
 
 
-def noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:
+def measure_noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:
     """Time-averaged noise diode signal (on - off) of each polarisation and channel.
 
     Args:
@@ -304,13 +304,13 @@ def noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:
     )
 
 
-def channel_width(ds: xr.Dataset) -> Quantity:
+def measure_channel_width(ds: xr.Dataset) -> Quantity:
     """Median channel width of a band dataset, in the file's units."""
     width = float(np.median(np.abs(np.diff(ds["frequency"].to_numpy()))))
     return width * _frequency_unit(ds)
 
 
-def gain_elevation_curves(path: str | Path | None = None) -> pd.DataFrame:
+def load_gain_elevation_curves(path: str | Path | None = None) -> pd.DataFrame:
     """Normalised gain-elevation curves of the dish.
 
     Args:
@@ -350,7 +350,7 @@ def _nearest_curves(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
     return nearest.sort_values("frequency")
 
 
-def relative_gain(
+def compute_relative_gain(
     elevation: NDArray[np.float64],
     frequency: Quantity,
     mjd: float,
@@ -366,7 +366,7 @@ def relative_gain(
         elevation (NDArray): Elevations in degrees.
         frequency (Quantity): Frequencies.
         mjd (float): Epoch, to pick between curves at the same frequency.
-        curves (pd.DataFrame): Result of :func:`gain_elevation_curves`.
+        curves (pd.DataFrame): Result of :func:`load_gain_elevation_curves`.
 
     Returns:
         NDArray: Relative gain (elevation, frequency).
@@ -403,7 +403,7 @@ def _elevation(ds: xr.Dataset) -> xr.DataArray:
     return ds["ELEVATION_ANGLE"].astype(float)
 
 
-def scan_flux_scale(
+def solve_flux_scale(
     first_scan: xr.Dataset,
     second_scan: xr.Dataset,
     source: Source,
@@ -415,7 +415,7 @@ def scan_flux_scale(
     """Flux scale (Jy per count) from a cross scan of a flux calibrator.
 
     The scale holds for any data taken with the same gain, which
-    :func:`system_power` can check. The calibrator is taken as unpolarised,
+    :func:`measure_system_power` can check. The calibrator is taken as unpolarised,
     giving half its flux density to each of AA and BB.
 
     Args:
@@ -434,14 +434,14 @@ def scan_flux_scale(
         xr.Dataset: ``jy_per_count`` (polarisation, frequency), the
         cross-scan ``peak`` and off-source ``baseline``, the
         ``beam_solid_angle`` and, when correcting for elevation, the
-        ``relative_gain`` (elevation, frequency) to apply to the data.
+        ``compute_relative_gain`` (elevation, frequency) to apply to the data.
     """
     scans = (first_scan, second_scan)
     arms = [
         fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins)
         for scan in scans
     ]
-    peak = cross_scan_peak(*arms)
+    peak = measure_cross_scan_peak(*arms)
     autos = ["AA", "BB"]
     scan_mjd = peak.attrs["mjd"]
     epoch = scan_mjd if mjd is None else mjd
@@ -470,13 +470,15 @@ def scan_flux_scale(
     if gain_elevation is False:
         logger.info("No gain-elevation correction")
         return solution
-    curves = gain_elevation_curves(None if gain_elevation is True else gain_elevation)
+    curves = load_gain_elevation_curves(
+        None if gain_elevation is True else gain_elevation
+    )
     elevation = float(np.mean([float(_elevation(scan).mean()) for scan in scans]))
     grid = np.arange(0, 90.5, 0.5)
     nearest = _nearest_curves(curves, scan_mjd)
     fitted = [nearest["elevation_min"].max(), nearest["elevation_max"].min()]
     gain = xr.DataArray(
-        relative_gain(grid, frequency, scan_mjd, curves),
+        compute_relative_gain(grid, frequency, scan_mjd, curves),
         dims=("elevation", "frequency"),
         coords={"elevation": grid, "frequency": peak["frequency"]},
         attrs={"fitted_elevation": [float(x) for x in fitted]},
@@ -497,7 +499,7 @@ def add_noise_diode(solution: xr.Dataset, cold_sky: xr.Dataset) -> xr.Dataset:
     """Express the noise diode in Jy using a flux scale with the same gain.
 
     Args:
-        solution (xr.Dataset): Flux scale, e.g. from :func:`scan_flux_scale`,
+        solution (xr.Dataset): Flux scale, e.g. from :func:`solve_flux_scale`,
             valid for the gain of ``cold_sky``.
         cold_sky (xr.Dataset): Calibrator dataset of a pointing with the
             diode on.
@@ -506,7 +508,7 @@ def add_noise_diode(solution: xr.Dataset, cold_sky: xr.Dataset) -> xr.Dataset:
         xr.Dataset: ``solution`` on the diode's channels, with the diode's
         ``noise_diode`` (Jy) and ``counts``.
     """
-    counts = noise_diode_counts(cold_sky)
+    counts = measure_noise_diode_counts(cold_sky)
     solution = solution.interp(frequency=counts["frequency"])
     noise_diode = counts * solution["jy_per_count"].sel(
         polarisation=counts["polarisation"]
@@ -554,7 +556,7 @@ def find_cross_scans(
             and length > 2 * radius
             and pointing.separation(position).min() < radius
         ):
-            arms.append((obs, scan_offsets(ds, position)[2]))
+            arms.append((obs, compute_scan_offsets(ds, position)[2]))
     pairs = []
     index = 0
     while index < len(arms) - 1:
@@ -567,14 +569,14 @@ def find_cross_scans(
     return pairs
 
 
-def scan_flux_scales(
+def solve_flux_scales(
     first_scan: SDHDF,
     second_scan: SDHDF,
     source: Source,
     cold_sky: SDHDF | None = None,
     **kwargs: Any,
 ) -> dict[tuple[str, str], xr.Dataset]:
-    """:func:`scan_flux_scale` for every band of a cross scan.
+    """:func:`solve_flux_scale` for every band of a cross scan.
 
     Args:
         first_scan (SDHDF): One arm.
@@ -582,7 +584,7 @@ def scan_flux_scales(
         source (Source): The flux calibrator.
         cold_sky (SDHDF, optional): A pointing with the diode on, with the
             same gain, to express the diode in Jy (:func:`add_noise_diode`).
-        **kwargs: Passed to :func:`scan_flux_scale`.
+        **kwargs: Passed to :func:`solve_flux_scale`.
 
     Returns:
         dict: Solutions keyed by (beam label, band label).
@@ -591,7 +593,7 @@ def scan_flux_scales(
     for first in first_scan.subbands:
         key = (first.beam_label, first.label)
         second = second_scan[first.beam_label][first.label]
-        solution = scan_flux_scale(
+        solution = solve_flux_scale(
             first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
         )
         if cold_sky is not None:
@@ -612,7 +614,7 @@ def _diode_off_level(calibrator: xr.Dataset) -> xr.DataArray:
     return level.transpose("polarisation", "frequency").compute()
 
 
-def noise_diode_flux(
+def measure_noise_diode_flux(
     first_scan: xr.Dataset,
     second_scan: xr.Dataset,
     cold_sky: xr.Dataset,
@@ -625,7 +627,7 @@ def noise_diode_flux(
 ) -> xr.Dataset:
     """Flux density of the noise diode from a cross scan of a flux calibrator.
 
-    Combines :func:`scan_flux_scale` and :func:`add_noise_diode`. The
+    Combines :func:`solve_flux_scale` and :func:`add_noise_diode`. The
     calibrator scans (diode off) and the cold-sky diode reference may be
     taken with different gains, for example in different sessions.
     ``assume`` says how to relate them:
@@ -652,7 +654,7 @@ def noise_diode_flux(
             time of the scans.
         n_shape_bins (int, optional): See :func:`fit_cross_scan`.
         gain_elevation (bool | str | Path, optional): See
-            :func:`scan_flux_scale`.
+            :func:`solve_flux_scale`.
 
     Returns:
         xr.Dataset: :func:`add_noise_diode` result, with the
@@ -661,14 +663,14 @@ def noise_diode_flux(
     if assume not in ("gain", "system_temperature"):
         msg = f"assume must be 'gain' or 'system_temperature', got {assume!r}"
         raise ValueError(msg)
-    diode_width = channel_width(cold_sky)
+    diode_width = measure_channel_width(cold_sky)
     first_scan, second_scan = (
         averaging.average(scan, frequency=diode_width)
-        if channel_width(scan) < 0.75 * diode_width
+        if measure_channel_width(scan) < 0.75 * diode_width
         else scan
         for scan in (first_scan, second_scan)
     )
-    solution = scan_flux_scale(
+    solution = solve_flux_scale(
         first_scan,
         second_scan,
         source,
@@ -715,8 +717,8 @@ def transfer_flux_scale(
 
     Args:
         solution (xr.Dataset): Flux scale for ``band``, e.g. from
-            :func:`scan_flux_scale`.
-        power (pd.DataFrame): :func:`system_power` table of the files from
+            :func:`solve_flux_scale`.
+        power (pd.DataFrame): :func:`measure_system_power` table of the files from
             the calibrator to the target, without gaps.
         band (str): Band label of the solution.
         mjd (float): A time during the target observation.
@@ -772,7 +774,9 @@ def _products_scale(auto: xr.DataArray, polarisations: xr.DataArray) -> xr.DataA
     return xr.concat(scales, dim=polarisations)
 
 
-def interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
+def interpolate_to_frequency(
+    arr: xr.DataArray, frequency: xr.DataArray
+) -> xr.DataArray:
     """Interpolate onto ``frequency``, holding the edge values for half a channel."""
     grid = np.asarray(arr["frequency"].to_numpy())
     half = 0.5 * float(np.median(np.abs(np.diff(grid))))
@@ -783,7 +787,7 @@ def interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray
     return arr.interp(frequency=target).assign_coords(frequency=frequency.to_numpy())
 
 
-def flux_scale(
+def compute_flux_scale(
     solution: xr.Dataset,
     frequency: xr.DataArray,
     diode_counts: xr.DataArray | None = None,
@@ -792,8 +796,8 @@ def flux_scale(
     """Factor converting counts to ``unit`` for each product, at ``frequency``.
 
     Args:
-        solution (xr.Dataset): Result of :func:`scan_flux_scale` or
-            :func:`noise_diode_flux`.
+        solution (xr.Dataset): Result of :func:`solve_flux_scale` or
+            :func:`measure_noise_diode_flux`.
         frequency (xr.DataArray): Channel frequencies to evaluate at, in the
             same units as the solution's.
         diode_counts (xr.DataArray, optional): The diode signal (on - off) of
@@ -811,12 +815,12 @@ def flux_scale(
         counts = diode_counts.interp(frequency=solution["frequency"])
         auto = (solution["noise_diode"] / counts).sel(polarisation=["AA", "BB"])
         per_count = _products_scale(auto, solution["polarisation"])
-    scale = interp_frequency(per_count, frequency)
+    scale = interpolate_to_frequency(per_count, frequency)
     if unit == "Jy":
         return scale
     if unit == "K":
         frequency_unit = u.Unit(solution["frequency"].attrs.get("units", "MHz"))
-        solid_angle = interp_frequency(solution["beam_solid_angle"], frequency)
+        solid_angle = interpolate_to_frequency(solution["beam_solid_angle"], frequency)
         # Rayleigh-Jeans main-beam brightness temperature
         jy_to_k = (1 * u.Jy).to_value(
             u.K,
@@ -832,7 +836,7 @@ def flux_scale(
     raise ValueError(msg)
 
 
-def observation_diode_counts(
+def select_diode_counts(
     calibrator: xr.Dataset | None, solution: xr.Dataset, diode: bool | None = None
 ) -> xr.DataArray | None:
     """The diode signal of an observation, if the diode was on.
@@ -855,7 +859,7 @@ def observation_diode_counts(
         raise ValueError(msg)
     if calibrator is None or diode is False:
         return None
-    diode_counts = noise_diode_counts(calibrator)
+    diode_counts = measure_noise_diode_counts(calibrator)
     # Some files record calibrator data while the diode was not switching
     own = float(np.nanmedian(diode_counts.sel(polarisation="AA").to_numpy()))
     expected = float(np.nanmedian(solution["counts"].sel(polarisation="AA").to_numpy()))
@@ -883,9 +887,9 @@ def apply_flux_calibration(
 
     Args:
         astronomy (xr.Dataset): Astronomy dataset, in counts.
-        solution (xr.Dataset): Result of :func:`scan_flux_scale` or
-            :func:`noise_diode_flux`, for this observation's gain (see
-            :func:`transfer_flux_scale`). If it has a ``relative_gain``, each
+        solution (xr.Dataset): Result of :func:`solve_flux_scale` or
+            :func:`measure_noise_diode_flux`, for this observation's gain (see
+            :func:`transfer_flux_scale`). If it has a ``compute_relative_gain``, each
             integration is corrected for the dish gain at its elevation.
         calibrator (xr.Dataset, optional): The observation's own calibrator
             data, when the diode was on. Its diode signal tracks the gain,
@@ -907,14 +911,18 @@ def apply_flux_calibration(
         ValueError: If ``diode`` is True and no diode signal is detected.
     """
     data = astronomy["data"]
-    diode_counts = observation_diode_counts(calibrator, solution, diode)
+    diode_counts = select_diode_counts(calibrator, solution, diode)
     if diode_counts is not None:
-        diode_in_data = interp_frequency(diode_counts, astronomy["frequency"])
+        diode_in_data = interpolate_to_frequency(diode_counts, astronomy["frequency"])
         data = data - duty_cycle * diode_in_data.sel(polarisation=data["polarisation"])
-    scale = flux_scale(solution, astronomy["frequency"], diode_counts, unit=unit)
+    scale = compute_flux_scale(
+        solution, astronomy["frequency"], diode_counts, unit=unit
+    )
     calibrated = data * scale.sel(polarisation=data["polarisation"])
     if "relative_gain" in solution:
-        gain = interp_frequency(solution["relative_gain"], astronomy["frequency"])
+        gain = interpolate_to_frequency(
+            solution["relative_gain"], astronomy["frequency"]
+        )
         elevation = _elevation(astronomy)
         if "fitted_elevation" in solution["relative_gain"].attrs:
             _warn_outside_fit(elevation, solution["relative_gain"], "The data")
@@ -975,7 +983,7 @@ class _Earlier:
     gain: dict[str, float]
 
 
-def system_power(
+def measure_system_power(
     observations: Sequence[SDHDF],
     threshold: float = 0.1,
     match_radius: Quantity = 3 * u.deg,

@@ -102,7 +102,7 @@ def flag_persistent_rfi(
     return _or_flags(ds, new.transpose("time", "frequency"))
 
 
-def box_filter(
+def apply_box_filter(
     spectrum: np.ndarray, sigma: float = 3, n_windows: int = 100
 ) -> np.ndarray:
     """Flag outliers in a 1-D spectrum by sigma-clipping in windows.
@@ -166,7 +166,7 @@ def flag_sigma_clip(
     data = data.where(~ds["flags"])
     data = data.chunk({"frequency": -1}) if data.chunks else data
     mask = xr.apply_ufunc(
-        box_filter,
+        apply_box_filter,
         data,
         input_core_dims=[["frequency"]],
         output_core_dims=[["frequency"]],

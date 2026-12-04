@@ -27,14 +27,16 @@ from astropy.units import Quantity
 from numpy.typing import NDArray
 
 from sdhdf import calibration
-from sdhdf.calibration import interp_frequency
+from sdhdf.calibration import interpolate_to_frequency
 
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF
     from sdhdf.skymodel import Source
 
 
-def xy_phase(diode_counts: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
+def measure_xy_phase(
+    diode_counts: xr.DataArray, frequency: xr.DataArray
+) -> xr.DataArray:
     """Phase between the receptors from the noise diode's cross product.
 
     Args:
@@ -45,7 +47,7 @@ def xy_phase(diode_counts: xr.DataArray, frequency: xr.DataArray) -> xr.DataArra
     Returns:
         xr.DataArray: Phase in radians (frequency).
     """
-    cross = interp_frequency(
+    cross = interpolate_to_frequency(
         diode_counts.sel(polarisation=["CR", "CI"]), frequency
     ).transpose("polarisation", "frequency")
     phase: xr.DataArray = xr.apply_ufunc(
@@ -56,7 +58,7 @@ def xy_phase(diode_counts: xr.DataArray, frequency: xr.DataArray) -> xr.DataArra
     return phase.assign_attrs(units="rad")
 
 
-def stokes_parameters(
+def convert_to_stokes(
     astronomy: xr.Dataset,
     phase: xr.DataArray,
     feed_angle: Quantity = 45 * u.deg,
@@ -75,11 +77,11 @@ def stokes_parameters(
     Args:
         astronomy (xr.Dataset): Flux-calibrated astronomy dataset with a
             ``PARALLACTIC_ANGLE`` coordinate in degrees.
-        phase (xr.DataArray): Instrumental phase from :func:`xy_phase`.
+        phase (xr.DataArray): Instrumental phase from :func:`measure_xy_phase`.
         feed_angle (Quantity, optional): Position angle of receptor A from
             the vertical, north through east. Defaults to 45 deg.
         leakage (xr.DataArray, optional): Instrumental polarisation from
-            :func:`instrumental_polarisation`, removed in the feed frame
+            :func:`measure_leakage`, removed in the feed frame
             before rotating onto the sky.
 
     Returns:
@@ -106,7 +108,7 @@ def stokes_parameters(
     feed_linear = (aa - bb) + 2j * cross.real
     circular = 2 * cross.imag
     if leakage is not None:
-        leak = interp_frequency(leakage, data["frequency"])
+        leak = interpolate_to_frequency(leakage, data["frequency"])
         feed_linear = feed_linear - (
             leak.sel(polarisation="Q", drop=True)
             + 1j * leak.sel(polarisation="U", drop=True)
@@ -123,7 +125,7 @@ def stokes_parameters(
     return astronomy.drop_dims("polarisation").assign(data=stokes)
 
 
-def ionospheric_rotation_measure(
+def compute_ionospheric_rotation_measure(
     astronomy: xr.Dataset,
     location: EarthLocation,
     iono_model_name: str = "ionex",
@@ -216,7 +218,7 @@ def remove_faraday_rotation(
     return stokes.assign(data=derotated.assign_attrs(data.attrs))
 
 
-def source_stokes(
+def measure_source_stokes(
     first: SDHDF,
     second: SDHDF,
     source: Source,
@@ -237,9 +239,9 @@ def source_stokes(
         source (Source): The source scanned.
         solutions (Mapping): Flux solution for each (beam label, band label),
             with the diode ``counts``.
-        feed_angle (Quantity, optional): See :func:`stokes_parameters`.
+        feed_angle (Quantity, optional): See :func:`convert_to_stokes`.
         diode (bool, optional): Override whether the diode was on.
-        leakage (xr.DataArray, optional): See :func:`stokes_parameters`.
+        leakage (xr.DataArray, optional): See :func:`convert_to_stokes`.
 
     Returns:
         xr.Dataset: ``stokes`` (polarisation, frequency) in Jy and its
@@ -256,11 +258,11 @@ def source_stokes(
             calibration.fit_cross_scan(arm.astronomy_dataset, source.position)
             for arm in calibrated
         ]
-        peak = calibration.cross_scan_peak(*fits)
-        counts = calibration.observation_diode_counts(
+        peak = calibration.measure_cross_scan_peak(*fits)
+        counts = calibration.select_diode_counts(
             band.calibrator_dataset, solutions[key], diode
         )
-        phase = xy_phase(
+        phase = measure_xy_phase(
             solutions[key]["counts"] if counts is None else counts, peak["frequency"]
         )
         datasets = [arm.astronomy_dataset for arm in calibrated]
@@ -277,7 +279,7 @@ def source_stokes(
             },
             coords={"PARALLACTIC_ANGLE": ("time", [parallactic])},
         )
-        stokes = stokes_parameters(
+        stokes = convert_to_stokes(
             peaks.rename(peak="data"), phase, feed_angle, leakage
         )
         # Each Stokes parameter is a sum of two products, so its error is
@@ -308,17 +310,17 @@ def source_stokes(
     )
 
 
-def instrumental_polarisation(stokes: xr.Dataset) -> xr.DataArray:
+def measure_leakage(stokes: xr.Dataset) -> xr.DataArray:
     """Instrumental polarisation in the feed frame, from an unpolarised source.
 
     The leakage is fixed to the feed, so it is measured there: the source's
     Stokes parameters are rotated back by the parallactic and feed angles and
     divided by Stokes I. Pass the result as ``leakage`` to
-    :func:`stokes_parameters`, :func:`source_stokes` or ``to_stokes``. It
+    :func:`convert_to_stokes`, :func:`measure_source_stokes` or ``to_stokes``. It
     should come from the same session as the data it corrects.
 
     Args:
-        stokes (xr.Dataset): :func:`source_stokes` of an unpolarised source,
+        stokes (xr.Dataset): :func:`measure_source_stokes` of an unpolarised source,
             without a leakage correction.
 
     Returns:
@@ -379,7 +381,7 @@ def fit_rotation_measure(
     median absolute residual from the peak (e.g. RFI) and runs it again.
 
     Args:
-        stokes (xr.Dataset): Result of :func:`source_stokes`.
+        stokes (xr.Dataset): Result of :func:`measure_source_stokes`.
         reference_frequency (Quantity): Frequency to give the angle at.
         max_rotation_measure (float, optional): Largest rotation measure
             searched, in rad/m2. Defaults to 1000.
@@ -431,7 +433,7 @@ def fit_rotation_measure(
     }
 
 
-def angle_offsets(
+def measure_angle_offsets(
     measurements: Sequence[tuple[Source, xr.Dataset]],
     ionospheric_rotation_measures: Sequence[float] | None = None,
 ) -> pd.DataFrame:
@@ -440,14 +442,14 @@ def angle_offsets(
     Each source's rotation measure and angle are fitted (:func:`fit_rotation_measure`)
     and compared with its sky model at the model's reference frequency, after
     taking off the ionospheric rotation. Subtract the median ``offset`` from
-    the feed angle given to :func:`stokes_parameters`.
+    the feed angle given to :func:`convert_to_stokes`.
 
     Args:
-        measurements (Sequence): (source, :func:`source_stokes` result) pairs.
+        measurements (Sequence): (source, :func:`measure_source_stokes` result) pairs.
             Sources need a :class:`~sdhdf.skymodel.PolarisationModel`.
         ionospheric_rotation_measures (Sequence[float], optional): Ionospheric
             rotation measure (rad/m2) for each measurement, e.g. from
-            :func:`ionospheric_rotation_measure`. Defaults to none.
+            :func:`compute_ionospheric_rotation_measure`. Defaults to none.
 
     Returns:
         pd.DataFrame: One row per measurement, with the measured and model
