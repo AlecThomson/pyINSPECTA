@@ -309,9 +309,11 @@ def test_diode_override():
         calibration.apply_flux_calibration(_target(), _solution(), diode=True)
 
 
-def _observation(name, start, gain):
-    ds = make_scan((1.0, 0.0))
-    ds = ds.assign(data=ds["data"] * gain / 100).assign_coords(
+def _observation(name, start, gain, direction=(1.0, 0.0), gradient=0.0):
+    ds = make_scan(direction)
+    along = np.linspace(-60, 60, ds.sizes["time"])[:, None, None, None]
+    data = (ds["data"] + gradient * (along + 60)) * gain / 100
+    ds = ds.assign(data=data).assign_coords(
         time=start + np.arange(ds.sizes["time"]) / 86400
     )
     band = SimpleNamespace(astronomy_dataset=ds, beam_label="beam_0", label="band_0")
@@ -331,6 +333,29 @@ def test_system_power():
     assert table["gain_step"].tolist() == [False, False, True]
     assert table["gain_state"].tolist() == [0, 0, 1]
     assert table["gap_minutes"].iloc[1] == pytest.approx(14.4 - 399 / 60, abs=0.01)
+    assert table["step_method"].tolist()[1:] == ["overlap", "overlap"]
+
+
+def test_system_power_ignores_sky_along_repeated_sweeps():
+    # Sweeps in the same direction with brighter sky at the end: their edges
+    # differ but the same sky matches
+    observations = [
+        _observation("a", 61061.0, 100.0, gradient=5.0),
+        _observation("b", 61061.01, 100.0, gradient=5.0),
+    ]
+    table = calibration.system_power(observations)
+    assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
+    assert not table["gain_step"].any()
+
+
+def test_system_power_crossing_arms_use_edges():
+    observations = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 50.0, direction=(0.0, 1.0)),
+    ]
+    table = calibration.system_power(observations)
+    assert table["step_method"].iloc[1] == "edges"
+    assert table["AA_step"].iloc[1] == pytest.approx(0.5, rel=1e-2)
 
 
 def test_system_power_real_file():

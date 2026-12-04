@@ -62,6 +62,14 @@ def _frequency_unit(ds: xr.Dataset) -> u.UnitBase:
     return u.Unit(ds["frequency"].attrs.get("units", "MHz"))
 
 
+def _pointing(ds: xr.Dataset) -> SkyCoord:
+    return SkyCoord(
+        ds["RIGHT_ASCENSION"].to_numpy().astype(str),
+        ds["DECLINATION"].to_numpy().astype(str),
+        unit=(u.hourangle, u.deg),
+    )
+
+
 def scan_offsets(
     ds: xr.Dataset, position: SkyCoord
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
@@ -76,11 +84,7 @@ def scan_offsets(
         tuple: Offsets along and across the scan (arcmin), and the scan
         direction as an (east, north) unit vector.
     """
-    pointing = SkyCoord(
-        ds["RIGHT_ASCENSION"].to_numpy().astype(str),
-        ds["DECLINATION"].to_numpy().astype(str),
-        unit=(u.hourangle, u.deg),
-    )
+    pointing = _pointing(ds)
     east, north = position.spherical_offsets_to(pointing)
     offsets = np.stack([east.to_value(u.arcmin), north.to_value(u.arcmin)], axis=-1)
     direction = offsets[-1] - offsets[0]
@@ -792,69 +796,118 @@ def apply_flux_calibration(
     )
 
 
-def system_power(observations: Sequence[SDHDF], threshold: float = 0.1) -> pd.DataFrame:
+def _power_step(
+    series: dict[str, NDArray[np.float64]],
+    pointing: SkyCoord,
+    previous_series: dict[str, NDArray[np.float64]],
+    previous_pointing: SkyCoord,
+    match_radius: Quantity,
+) -> tuple[dict[str, float], str]:
+    """Power ratio to the previous observation, on matching sky where possible."""
+    index, separation, _ = pointing.match_to_catalog_sky(previous_pointing)
+    matched = separation < match_radius
+    # Matches piling onto a few earlier pointings (e.g. the centre of a
+    # crossing scan arm) compare different sky, so need many distinct ones
+    if np.unique(index[matched]).size >= max(10, matched.sum() // 2):
+        steps = {
+            pol: float(
+                np.nanmedian(
+                    series[pol][matched] / previous_series[pol][index[matched]]
+                )
+            )
+            for pol in series
+        }
+        return steps, "overlap"
+    # RFI only adds power, so a low percentile resists bursts
+    start = max(1, len(pointing) // 20)
+    end = max(1, len(previous_pointing) // 20)
+    steps = {
+        pol: float(
+            np.nanpercentile(series[pol][:start], 25)
+            / np.nanpercentile(previous_series[pol][-end:], 25)
+        )
+        for pol in series
+    }
+    return steps, "edges"
+
+
+def system_power(
+    observations: Sequence[SDHDF],
+    threshold: float = 0.1,
+    match_radius: Quantity = 3 * u.deg,
+) -> pd.DataFrame:
     """Power of each band of each observation, to find gain steps.
 
-    A step in power between the end of one observation and the start of the
-    next, when they are close in time and on the sky, means the gain changed
-    (for example the attenuators were reset). Its size is the gain ratio,
-    which :func:`transfer_flux_scale` uses to carry a flux scale across it.
+    Each observation is compared with the previous one of the same band.
+    Where they cover the same sky, such as neighbouring survey scans, the
+    power is compared pointing by pointing. Otherwise the start of one is
+    compared with the end of the previous one, which is only reliable when
+    they are close in time and on the sky. A step in power means the gain
+    changed (for example the attenuators were reset). Its size is the gain
+    ratio, which :func:`transfer_flux_scale` uses to carry a flux scale
+    across it.
 
     Args:
         observations (Sequence[SDHDF]): Observations, e.g. one night's files.
         threshold (float, optional): Fractional step in power taken as a gain
             step. Defaults to 0.1.
+        match_radius (Quantity, optional): Largest separation of pointings
+            compared as the same sky. Defaults to 3 deg.
 
     Returns:
         pd.DataFrame: One row per observation, beam and band, in time order:
         the median ``AA`` and ``BB`` counts; ``AA_step`` and ``BB_step``, the
-        power at the start over that at the end of the previous observation
-        of the band; ``gap_minutes`` between them; ``gain_step`` where a step
-        exceeds ``threshold``; and ``gain_state``, counting steps in the band.
+        power ratio to the previous observation of the band;
+        ``step_method``, ``"overlap"`` or ``"edges"``; ``gap_minutes``
+        between them; ``gain_step`` where a step exceeds ``threshold``; and
+        ``gain_state``, counting steps in the band.
     """
+    bands = sorted(
+        ((obs, sb) for obs in observations for sb in obs.subbands),
+        key=lambda pair: float(pair[1].astronomy_dataset["time"].min()),
+    )
+    previous: dict[
+        tuple[str, str], tuple[dict[str, NDArray[np.float64]], SkyCoord, float]
+    ] = {}
     rows = []
-    for obs in observations:
-        for sb in obs.subbands:
-            ds = sb.astronomy_dataset
-            data = ds["data"].isel(bin=0).where(~ds["flags"])
-            edge = max(1, ds.sizes["time"] // 20)
-            row: dict[str, object] = {
-                "file": obs.filename.name if obs.filename else None,
-                "mjd": float(ds["time"].min()),
-                "end_mjd": float(ds["time"].max()),
-                "beam": sb.beam_label,
-                "band": sb.label,
-                "frequency": float(ds["frequency"].median()),
-            }
-            for pol in ("AA", "BB"):
-                values = data.sel(polarisation=pol).to_numpy()
-                row[pol] = float(np.nanmedian(values))
-                # RFI only adds power, so a low percentile resists bursts
-                per_time = np.nanmedian(values, axis=1)
-                row[f"{pol}_start"] = float(np.nanpercentile(per_time[:edge], 25))
-                row[f"{pol}_end"] = float(np.nanpercentile(per_time[-edge:], 25))
-            rows.append(row)
-    table = pd.DataFrame(rows).sort_values(["beam", "band", "mjd"])
-    previous = table.groupby(["beam", "band"]).shift()
-    table["gap_minutes"] = (table["mjd"] - previous["end_mjd"]) * 24 * 60
-    for pol in ("AA", "BB"):
-        table[f"{pol}_step"] = table[f"{pol}_start"] / previous[f"{pol}_end"]
+    for obs, sb in bands:
+        ds = sb.astronomy_dataset
+        data = ds["data"].isel(bin=0).where(~ds["flags"])
+        series = {
+            pol: np.nanmedian(data.sel(polarisation=pol).to_numpy(), axis=1)
+            for pol in ("AA", "BB")
+        }
+        pointing = _pointing(ds)
+        key = (sb.beam_label, sb.label)
+        start = float(ds["time"].min())
+        row: dict[str, object] = {
+            "file": obs.filename.name if obs.filename else None,
+            "mjd": start,
+            "beam": sb.beam_label,
+            "band": sb.label,
+            "frequency": float(ds["frequency"].median()),
+            "AA": float(np.nanmedian(series["AA"])),
+            "BB": float(np.nanmedian(series["BB"])),
+        }
+        if key in previous:
+            previous_series, previous_pointing, previous_end = previous[key]
+            steps, method = _power_step(
+                series, pointing, previous_series, previous_pointing, match_radius
+            )
+            row.update(
+                AA_step=steps["AA"],
+                BB_step=steps["BB"],
+                step_method=method,
+                gap_minutes=(start - previous_end) * 24 * 60,
+            )
+        previous[key] = (series, pointing, float(ds["time"].max()))
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    for column in ("AA_step", "BB_step", "step_method", "gap_minutes"):
+        if column not in table:
+            table[column] = np.nan
     table["gain_step"] = (table["AA_step"] - 1).abs().gt(threshold) | (
         table["BB_step"] - 1
     ).abs().gt(threshold)
     table["gain_state"] = table.groupby(["beam", "band"])["gain_step"].cumsum()
-    columns = [
-        "file",
-        "mjd",
-        "beam",
-        "band",
-        "frequency",
-        "AA",
-        "BB",
-        "AA_step",
-        "BB_step",
-        "gap_minutes",
-        "gain_step",
-        "gain_state",
-    ]
-    return table[columns].sort_values(["mjd", "beam", "band"]).reset_index(drop=True)
+    return table.reset_index(drop=True)
