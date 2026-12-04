@@ -1,8 +1,8 @@
 # Normalised gain-elevation curves for the Murriyang UWL receiver, from Table 1.6
 # of the Murriyang (Parkes) user guide, as of November 2026.
 #
-# G(el) = sum c_i el^i, with el in degrees. Curves are held at their end values
-# outside the fitted elevation range. User curves use the same format.
+# G(el) = sum c_i el^i, with el in degrees. Curves are extrapolated
+# outside the fitted elevation range, with a warning. User curves use the same format.
 #
 # [[curve]]
 # frequency = "1408 MHz"

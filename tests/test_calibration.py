@@ -388,9 +388,28 @@ def test_gain_elevation_curves():
         np.array([20.0, 40.0, 65.0]), [1000, 1408] * u.MHz, 60219, curves
     )
     assert gain[2] == pytest.approx(1.0, abs=1e-3)
-    # Held at the end of the fitted range, and flat below 1408 MHz
-    assert gain[0] == pytest.approx(gain[1])
+    # Extrapolated below the fitted 40 deg, and flat below 1408 MHz
+    assert gain[0, 1] == pytest.approx(0.8967 + 0.003175 * 20 - 2.439e-5 * 20**2)
+    assert gain[0, 1] < gain[1, 1]
     assert gain[:, 0] == pytest.approx(gain[:, 1])
+
+
+def test_gain_elevation_warns_outside_fit(tmp_path, caplog):
+    path = tmp_path / "curve.toml"
+    path.write_text(
+        '[[curve]]\nfrequency = "1400 MHz"\ndate = "2025-01-01"\n'
+        "elevation_range = [45, 85]\ncoefficients = [0.4, 0.01]\n"
+    )
+    solution = calibration.scan_flux_scale(
+        make_scan((1.0, 0.0), elevation=40.0),
+        make_scan((0.0, 1.0), seed=2, elevation=40.0),
+        SOURCE,
+        gain_elevation=path,
+    )
+    assert "outside the 45-85 deg" in caplog.text
+    assert solution["relative_gain"].sel(elevation=40.0).to_numpy() == pytest.approx(
+        0.8
+    )
 
 
 def _linear_curve(tmp_path):
