@@ -8,13 +8,16 @@ import numpy as np
 import pytest
 import xarray as xr
 from astropy.coordinates import EarthLocation
+from conftest import data_path
 
+from sdhdf import SDHDF
 from sdhdf.polarisation import (
     ionospheric_rotation_measure,
     remove_faraday_rotation,
     stokes_parameters,
     xy_phase,
 )
+from sdhdf.sdhdf import Beam, SubBand
 from sdhdf.writer import band_parameters_row
 
 FREQUENCY = np.array([1400.0, 1401.0, 1402.0])
@@ -138,7 +141,12 @@ def test_remove_faraday_rotation():
     np.testing.assert_allclose(derotated.sel(polarisation="I"), 1.0)
 
 
-def test_ionospheric_rotation_measure(monkeypatch):
+PARKES = EarthLocation.from_geodetic(148.2635 * u.deg, -32.9984 * u.deg, 415 * u.m)
+
+
+@pytest.fixture
+def fake_spinifex(monkeypatch):
+    """spinifex with a constant -2 rad/m2 ionosphere, recording its arguments."""
     calls = {}
 
     def fake_get_rm_from_altaz(loc, altaz, iono_model_name, **kwargs):
@@ -150,14 +158,39 @@ def test_ionospheric_rotation_measure(monkeypatch):
     get_rm.get_rm_from_altaz = fake_get_rm_from_altaz
     monkeypatch.setitem(sys.modules, "spinifex", ModuleType("spinifex"))
     monkeypatch.setitem(sys.modules, "spinifex.get_rm", get_rm)
+    return calls
 
+
+def test_ionospheric_rotation_measure(fake_spinifex):
     ds = _stokes_data(0.0, 0.0, [60000.0, 60000.01], np.array([1400.0]))
-    location = EarthLocation.from_geodetic(
-        148.2635 * u.deg, -32.9984 * u.deg, 415 * u.m
-    )
-    rm = ionospheric_rotation_measure(ds, location, prefix="cod")
+    rm = ionospheric_rotation_measure(ds, PARKES, prefix="cod")
     np.testing.assert_allclose(rm, -2.0)
     assert rm.attrs["rotation_measure_error"] == pytest.approx(0.1)
-    assert calls["model"] == "ionex"
-    assert calls["prefix"] == "cod"
-    np.testing.assert_allclose(calls["altaz"].alt.deg, 40.0)
+    assert fake_spinifex["model"] == "ionex"
+    assert fake_spinifex["prefix"] == "cod"
+    np.testing.assert_allclose(fake_spinifex["altaz"].alt.deg, 40.0)
+
+
+def test_ionospheric_rotation_measure_needs_spinifex(monkeypatch):
+    monkeypatch.setitem(sys.modules, "spinifex.get_rm", None)
+    ds = _stokes_data(0.0, 0.0, [60000.0], np.array([1400.0]))
+    with pytest.raises(ImportError, match="sdhdf\\[ionosphere\\]"):
+        ionospheric_rotation_measure(ds, PARKES)
+
+
+def test_correct_ionosphere_sdhdf(fake_spinifex):
+    frequency = np.array([1000.0, 2000.0])
+    wavelength_sq = (299792458 / (frequency * 1e6)) ** 2
+    angle = -2.0 * wavelength_sq
+    ds = _stokes_data(
+        np.cos(2 * angle), np.sin(2 * angle), [60000.0, 60000.01], frequency
+    )
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    sdhdf = SDHDF(metadata, [Beam("beam_0", [SubBand("band_0", "beam_0", ds)])])
+    corrected = sdhdf.correct_ionosphere(PARKES)
+    data = corrected["beam_0"]["band_0"].astronomy_dataset["data"].isel(bin=0)
+    np.testing.assert_allclose(data.sel(polarisation="Q"), 1.0)
+    np.testing.assert_allclose(data.sel(polarisation="U"), 0.0, atol=1e-12)
+    last = corrected.history.iloc[-1].to_numpy().astype(str)
+    assert "sdhdf.correct_ionosphere" in last
+    assert fake_spinifex["model"] == "ionex"
