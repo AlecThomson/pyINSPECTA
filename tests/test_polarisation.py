@@ -9,14 +9,18 @@ import pytest
 import xarray as xr
 from astropy.coordinates import EarthLocation, SkyCoord
 from conftest import data_path
+from test_calibration import FREQUENCY as FREQUENCY_CAL
+from test_calibration import SOURCE, make_cold_sky, make_scan
 
 from sdhdf import SDHDF
+from sdhdf.calibration import noise_diode_flux
 from sdhdf.polarisation import (
     angle_offsets,
     fit_rotation_measure,
     instrumental_polarisation,
     ionospheric_rotation_measure,
     remove_faraday_rotation,
+    source_stokes,
     stokes_parameters,
     xy_phase,
 )
@@ -320,3 +324,48 @@ def test_angle_offsets():
     no_model = Source("c", SkyCoord(0, 0, unit="deg"))
     with pytest.raises(ValueError, match="No polarisation model"):
         angle_offsets([(no_model, measurements[0][1])])
+
+
+def _arm(direction, seed, cross):
+    """A synthetic cross-scan arm with ``cross`` of the beam in CR."""
+    scan = make_scan(direction, seed=seed)
+    beam = (scan["data"].sel(polarisation="AA") - 1000) / 100
+    data = scan["data"].copy()
+    data.loc[{"polarisation": "CR"}] = cross * beam * np.sqrt(100 * 80)
+    n = scan.sizes["time"]
+    return scan.assign(data=data).assign_coords(
+        PARALLACTIC_ANGLE=("time", np.full(n, 30.0)),
+        AZIMUTH_ANGLE=("time", np.full(n, 10.0)),
+    )
+
+
+def test_source_stokes_measures_leakage():
+    # An unpolarised source with 1% of Stokes I leaking into feed U
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+
+    def observation(direction, seed):
+        band = SubBand("band_0", "beam_0", _arm(direction, seed, cross=0.01))
+        return SDHDF(metadata, [Beam("beam_0", [band])])
+
+    solution = noise_diode_flux(
+        make_scan((1.0, 0.0)),
+        make_scan((0.0, 1.0), seed=2),
+        make_cold_sky(diode_jy=1.4),
+        SOURCE,
+        assume="gain",
+    )
+    solutions = {("beam_0", "band_0"): solution}
+    first, second = observation((1.0, 0.0), 1), observation((0.0, 1.0), 2)
+    stokes = source_stokes(first, second, SOURCE, solutions)
+    flux = SOURCE.flux_density(FREQUENCY_CAL * u.MHz).to_value(u.Jy)
+    total = stokes["stokes"].sel(polarisation="I")
+    np.testing.assert_allclose(total, flux, rtol=0.01)
+    assert stokes.attrs["parallactic_angle"] == pytest.approx(30.0)
+
+    leakage = instrumental_polarisation(stokes)
+    np.testing.assert_allclose(leakage.sel(polarisation="U"), 0.01, atol=5e-4)
+    np.testing.assert_allclose(leakage.sel(polarisation=["Q", "V"]), 0.0, atol=5e-4)
+
+    corrected = source_stokes(first, second, SOURCE, solutions, leakage=leakage)
+    linear = corrected["stokes"].sel(polarisation=["Q", "U", "V"])
+    np.testing.assert_allclose(linear, 0.0, atol=1e-3 * flux.max())
