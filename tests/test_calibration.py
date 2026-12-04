@@ -311,14 +311,35 @@ def test_diode_override():
         calibration.apply_flux_calibration(_target(), _solution(), diode=True)
 
 
-def _observation(name, start, gain, direction=(1.0, 0.0), gradient=0.0, across=0.0):
+def _observation(
+    name,
+    start,
+    gain,
+    direction=(1.0, 0.0),
+    gradient=0.0,
+    across=0.0,
+    diode=False,
+    sky=0.0,
+):
+    """A scan with ``sky`` counts per unit gain added, and the diode if ``diode``."""
     ds = make_scan(direction, across=across)
     along = np.linspace(-60, 60, ds.sizes["time"])[:, None, None, None]
-    data = (ds["data"] + gradient * (along + 60)) * gain / 100
+    data = (ds["data"] + gradient * (along + 60) + sky) * gain / 100
     ds = ds.assign(data=data).assign_coords(
         time=start + np.arange(ds.sizes["time"]) / 86400
     )
-    band = SimpleNamespace(astronomy_dataset=ds, beam_label="beam_0", label="band_0")
+    calibrator = None
+    if diode is not None:
+        # The diode signal follows the gain; the off power also follows the sky
+        cold = make_cold_sky(diode_jy=1.4 if diode else 0.0, gain=gain)
+        off = (cold["off"] + sky) * gain / 100
+        calibrator = cold.assign(off=off, on=off + cold["on"] - cold["off"])
+    band = SimpleNamespace(
+        astronomy_dataset=ds,
+        calibrator_dataset=calibrator,
+        beam_label="beam_0",
+        label="band_0",
+    )
     return SimpleNamespace(filename=Path(name), subbands=[band])
 
 
@@ -372,6 +393,51 @@ def test_system_power_crossing_arms_use_edges():
     table = calibration.measure_system_power(observations)
     assert table["step_method"].iloc[1] == "edges"
     assert table["AA_step"].iloc[1] == pytest.approx(0.5, rel=1e-2)
+
+
+def test_system_power_from_the_diode():
+    # b looks at much brighter sky with the same gain; c has half the gain
+    observations = [
+        _observation("a", 61061.0, 100.0, diode=True),
+        _observation("b", 61061.01, 100.0, diode=True, sky=300.0, across=600.0),
+        _observation("c", 61061.02, 50.0, diode=True, sky=300.0, across=600.0),
+    ]
+    table = calibration.measure_system_power(observations)
+    assert table["diode"].tolist() == [True, True, True]
+    assert table["step_method"].tolist()[1:] == ["diode", "diode"]
+    assert table["AA_step"].iloc[1] == pytest.approx(1.0, rel=1e-6)
+    assert table["AA_step"].iloc[2] == pytest.approx(0.5, rel=1e-6)
+    assert table["gain_step"].tolist() == [False, False, True]
+
+    # Total power alone takes the brighter sky for a gain step
+    without = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 100.0, sky=300.0, across=600.0),
+    ]
+    table = calibration.measure_system_power(without)
+    assert table["diode"].tolist() == [False, False]
+    assert table["step_method"].iloc[1] == "edges"
+    assert table["gain_step"].iloc[1]
+
+
+def test_diode_left_on_is_reported(caplog):
+    on = _observation("science", 61061.0, 100.0, diode=True).subbands[0]
+    off = _observation("science", 61061.0, 100.0, diode=False).subbands[0]
+    assert calibration.is_diode_on(
+        calibration.measure_diode_signal(on.calibrator_dataset)
+    )
+    assert not calibration.is_diode_on(
+        calibration.measure_diode_signal(off.calibrator_dataset)
+    )
+    calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=on.calibrator_dataset, diode=False
+    )
+    assert "show the noise diode switching" in caplog.text
+    caplog.clear()
+    calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=off.calibrator_dataset, diode=False
+    )
+    assert "noise diode" not in caplog.text
 
 
 def test_system_power_real_file():

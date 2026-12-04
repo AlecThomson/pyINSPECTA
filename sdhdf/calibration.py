@@ -327,6 +327,42 @@ def measure_noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:
     )
 
 
+def measure_diode_signal(calibrator: xr.Dataset) -> pd.DataFrame:
+    """Typical noise diode signal of an observation, measured from the data.
+
+    Metadata about the diode can be wrong, so its state is read from the
+    difference between the on and off bins.
+
+    Args:
+        calibrator (xr.Dataset): Calibrator dataset with ``on`` and ``off``.
+
+    Returns:
+        pd.DataFrame: For AA and BB, the median over channels of the diode
+        ``counts`` (on - off), and that signal as a ``fraction`` of the off
+        power.
+    """
+    counts = measure_noise_diode_counts(calibrator).sel(polarisation=["AA", "BB"])
+    off = calibrator["off"].isel(bin=0).sel(polarisation=["AA", "BB"])
+    off = off.where(~calibrator["flags"]).median("time").compute()
+    fraction = (counts / off).transpose("polarisation", "frequency").to_numpy()
+    return pd.DataFrame(
+        {
+            "counts": np.nanmedian(counts.to_numpy(), axis=1),
+            "fraction": np.nanmedian(fraction, axis=1),
+        },
+        index=["AA", "BB"],
+    )
+
+
+def is_diode_on(signal: pd.DataFrame, threshold: float = 0.01) -> bool:
+    """Whether a :func:`measure_diode_signal` result shows the diode switching."""
+    if (signal["fraction"] < -threshold).all():
+        logger.warning(
+            "The noise diode signal is negative: the on and off bins look swapped"
+        )
+    return bool((signal["fraction"].abs() > threshold).any())
+
+
 def measure_channel_width(ds: xr.Dataset) -> Quantity:
     """Median channel width of a band dataset, in the file's units."""
     width = float(np.median(np.abs(np.diff(ds["frequency"].to_numpy()))))
@@ -906,7 +942,16 @@ def select_diode_counts(
     if diode is True and calibrator is None:
         msg = "diode=True but there is no calibrator data"
         raise ValueError(msg)
-    if calibrator is None or diode is False:
+    if calibrator is None:
+        return None
+    if diode is False:
+        signal = measure_diode_signal(calibrator)
+        if is_diode_on(signal):
+            logger.warning(
+                "diode=False, but the calibrator data show the noise diode "
+                f"switching ({signal['fraction'].abs().max():.1%} of the off power). "
+                "Its signal is left in the data."
+            )
         return None
     diode_counts = measure_noise_diode_counts(calibrator)
     # Some files record calibrator data while the diode was not switching
@@ -1030,6 +1075,7 @@ class _Earlier:
     pointing: SkyCoord
     end: float
     gain: dict[str, float]
+    diode: dict[str, float] | None
 
 
 def measure_system_power(
@@ -1040,15 +1086,24 @@ def measure_system_power(
 ) -> pd.DataFrame:
     """Power of each band of each observation, to find gain steps.
 
-    Each observation is compared with the most recent of the previous
-    ``lookback`` observations of the band that covers the same sky, such as
-    a neighbouring science target scan or a repeated track, pointing by pointing.
-    Steps already counted in between are divided out. Without any overlap,
-    the start of the observation is compared with the end of the previous
-    one, which is only reliable when they are close in time, on the sky and
-    in elevation. A step in power means the gain changed (for example the
-    attenuators were reset). Its size is the gain ratio, which
-    :func:`transfer_flux_scale` uses to carry a flux scale across it.
+    When the noise diode was on, its signal is compared with that of the most
+    recent of the previous ``lookback`` observations of the band with the
+    diode on. The diode is injected before the amplifiers, so its signal in
+    counts follows the gain and not the sky. This is the reliable method.
+
+    Without the diode the total power is used, which also changes with the
+    sky and elevation. Each observation is then compared with the most recent
+    earlier observation of the band that covers the same sky, such as a
+    neighbouring science target scan or a repeated track, pointing by
+    pointing. Without any overlap, the start of the observation is compared
+    with the end of the previous one, which is only reliable when they are
+    close in time, on the sky and in elevation. Steps already counted in
+    between are divided out.
+
+    A step means the gain changed (for example the attenuators were reset).
+    Its size is the gain ratio, which :func:`transfer_flux_scale` uses to
+    carry a flux scale across it. The diode state of every observation is
+    measured from the data and reported, to catch set-up errors.
 
     Args:
         observations (Sequence[SDHDF]): Observations, e.g. one night's files.
@@ -1062,10 +1117,13 @@ def measure_system_power(
     Returns:
         pd.DataFrame: One row per observation, beam and band, in time order:
         the typical ``AA`` and ``BB`` counts (median over time of the 25th
-        percentile over channels); ``AA_step`` and ``BB_step``, the gain ratio to the previous observation of the band; ``step_method``,
-        ``"overlap"`` or ``"edges"``; ``reference``, the observation compared
-        with; ``gap_minutes`` since it ended; ``gain_step`` where a step
-        exceeds ``threshold``; and ``gain_state``, counting steps in the band.
+        percentile over channels); ``diode``, whether the data show the diode
+        switching (None without calibrator data); ``AA_step`` and
+        ``BB_step``, the gain ratio to the previous observation of the band;
+        ``step_method``, ``"diode"``, ``"overlap"`` or ``"edges"``;
+        ``reference``, the observation compared with; ``gap_minutes`` since it
+        ended; ``gain_step`` where a step exceeds ``threshold``; and
+        ``gain_state``, counting steps in the band.
     """
     bands = sorted(
         ((obs, sb) for obs in observations for sb in obs.subbands),
@@ -1085,6 +1143,17 @@ def measure_system_power(
         pointing = _pointing(ds)
         name = obs.filename.name if obs.filename else None
         start = float(ds["time"].min())
+        diode_on = None
+        diode = None
+        if sb.calibrator_dataset is not None:
+            signal = measure_diode_signal(sb.calibrator_dataset)
+            diode_on = is_diode_on(signal)
+            if diode_on:
+                diode = dict(
+                    zip(
+                        ("AA", "BB"), signal["counts"].to_numpy().tolist(), strict=False
+                    )
+                )
         row: dict[str, object] = {
             "file": name,
             "mjd": start,
@@ -1093,24 +1162,41 @@ def measure_system_power(
             "frequency": float(ds["frequency"].median()),
             "AA": float(np.nanmedian(series["AA"])),
             "BB": float(np.nanmedian(series["BB"])),
+            "diode": diode_on,
         }
         earlier = history.setdefault((sb.beam_label, sb.label), [])
         gain = {"AA": 1.0, "BB": 1.0}
         if earlier:
             last = earlier[-1]
-            reference, method = last, "edges"
-            steps = _edge_ratio(series, last.series)
-            for candidate in reversed(earlier[-lookback:]):
-                ratio = _overlap_ratio(
-                    series, pointing, candidate.series, candidate.pointing, match_radius
-                )
-                if ratio is not None:
-                    reference, method = candidate, "overlap"
-                    steps = {
-                        pol: ratio[pol] * candidate.gain[pol] / last.gain[pol]
-                        for pol in ratio
-                    }
-                    break
+            with_diode = [(e, e.diode) for e in earlier[-lookback:] if e.diode]
+            if diode is not None and with_diode:
+                reference, reference_diode = with_diode[-1]
+                method = "diode"
+                steps = {
+                    pol: diode[pol]
+                    / reference_diode[pol]
+                    * reference.gain[pol]
+                    / last.gain[pol]
+                    for pol in ("AA", "BB")
+                }
+            else:
+                reference, method = last, "edges"
+                steps = _edge_ratio(series, last.series)
+                for candidate in reversed(earlier[-lookback:]):
+                    ratio = _overlap_ratio(
+                        series,
+                        pointing,
+                        candidate.series,
+                        candidate.pointing,
+                        match_radius,
+                    )
+                    if ratio is not None:
+                        reference, method = candidate, "overlap"
+                        steps = {
+                            pol: ratio[pol] * candidate.gain[pol] / last.gain[pol]
+                            for pol in ratio
+                        }
+                        break
             gain = {pol: last.gain[pol] * steps[pol] for pol in steps}
             row.update(
                 AA_step=steps["AA"],
@@ -1119,7 +1205,9 @@ def measure_system_power(
                 reference=reference.file,
                 gap_minutes=(start - reference.end) * 24 * 60,
             )
-        earlier.append(_Earlier(name, series, pointing, float(ds["time"].max()), gain))
+        earlier.append(
+            _Earlier(name, series, pointing, float(ds["time"].max()), gain, diode)
+        )
         rows.append(row)
     table = pd.DataFrame(rows)
     for column in ("AA_step", "BB_step", "step_method", "reference", "gap_minutes"):
@@ -1129,4 +1217,14 @@ def measure_system_power(
         table["BB_step"] - 1
     ).abs().gt(threshold)
     table["gain_state"] = table.groupby(["beam", "band"])["gain_step"].cumsum()
+    from_power = table["gain_step"] & table["step_method"].isin(["overlap", "edges"])
+    if from_power.any():
+        logger.warning(
+            f"{int(from_power.sum())} gain steps were found from total power, which "
+            "also changes with the sky and elevation. Check them before "
+            "transferring a flux scale across them."
+        )
+    diode_files = sorted(set(table.loc[table["diode"].eq(True), "file"].dropna()))
+    if 0 < len(diode_files) < table["file"].nunique():
+        logger.info(f"The noise diode was switching in: {', '.join(diode_files)}")
     return table.reset_index(drop=True)
