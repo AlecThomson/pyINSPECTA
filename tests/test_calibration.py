@@ -577,3 +577,10 @@ def test_to_stokes_sdhdf():
     assert data.sel(polarisation="I").to_numpy() == pytest.approx(23.0, rel=5e-3)
     assert np.abs(data.sel(polarisation=["Q", "U", "V"]).to_numpy()).max() < 0.05
     assert "sdhdf.to_stokes" in stokes.history.iloc[-1].to_numpy().astype(str)
+    calibrated = _sdhdf(target).calibrate(solutions)
+    offset = calibrated.to_stokes(solutions, angle_offset=10 * u.deg)
+    rotated = calibrated.to_stokes(solutions, feed_angle=35 * u.deg)
+    xr.testing.assert_allclose(
+        offset["beam_0"]["band_0"].astronomy_dataset["data"],
+        rotated["beam_0"]["band_0"].astronomy_dataset["data"],
+    )

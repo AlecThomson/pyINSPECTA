@@ -349,6 +349,7 @@ class SubBand:
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
         leakage: xr.DataArray | None = None,
+        angle_offset: Quantity = 0 * u.deg,
     ) -> SubBand:
         """Convert flux-calibrated data to IAU Stokes I, Q, U and V.
 
@@ -364,6 +365,9 @@ class SubBand:
             diode (bool, optional): Override whether the diode was on.
             leakage (xr.DataArray, optional): Instrumental polarisation from
                 :func:`sdhdf.polarisation.instrumental_polarisation`.
+            angle_offset (Quantity, optional): Polarisation angle error to
+                remove, e.g. the median ``offset`` from
+                :func:`sdhdf.polarisation.angle_offsets`. Defaults to 0 deg.
 
         Returns:
             SubBand: The band in Stokes parameters.
@@ -378,7 +382,7 @@ class SubBand:
         return replace(
             self,
             astronomy_dataset=polarisation.stokes_parameters(
-                ds, phase, feed_angle, leakage
+                ds, phase, feed_angle - angle_offset, leakage
             ),
         )
 
@@ -678,6 +682,7 @@ class SDHDF:
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
         leakage: xr.DataArray | None = None,
+        angle_offset: Quantity = 0 * u.deg,
     ) -> SDHDF:
         """Convert every flux-calibrated band to IAU Stokes parameters.
 
@@ -692,13 +697,20 @@ class SDHDF:
             leakage (xr.DataArray, optional): Instrumental polarisation over
                 all bands, from
                 :func:`sdhdf.polarisation.instrumental_polarisation`.
+            angle_offset (Quantity, optional): Polarisation angle error to
+                remove, e.g. the median ``offset`` from
+                :func:`sdhdf.polarisation.angle_offsets`. Defaults to 0 deg.
 
         Returns:
             SDHDF: The copy in Stokes parameters.
         """
         stokes = self.map_subbands(
             lambda sb: sb.to_stokes(
-                solutions[(sb.beam_label, sb.label)], feed_angle, diode, leakage
+                solutions[(sb.beam_label, sb.label)],
+                feed_angle,
+                diode,
+                leakage,
+                angle_offset,
             )
         )
         return stokes.with_history(
@@ -707,6 +719,7 @@ class SDHDF:
             {
                 "feed_angle": str(feed_angle.to(u.deg)),
                 "diode": str(diode),
+                "angle_offset": str(angle_offset.to(u.deg)),
                 "leakage": "none"
                 if leakage is None
                 else str(leakage.attrs.get("source", "given")),
