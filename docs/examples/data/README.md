@@ -1,7 +1,7 @@
 # Example data
 
 Public Murriyang (Parkes) UWL observations from PEGASUS (project P1123) on
-3 January 2024, from the [CSIRO Data Access Portal](https://data.csiro.au).
+3 January 2024, from the [Australia Telescope Online Archive](https://atoa.atnf.csiro.au) (ATOA).
 
 | File | Source |
 |---|---|
