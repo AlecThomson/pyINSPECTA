@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -30,7 +30,7 @@ from scipy.optimize import curve_fit
 
 from sdhdf import averaging
 from sdhdf.logger import logger
-from sdhdf.skymodel import Source
+from sdhdf.skymodel import SkyModel, Source
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -69,6 +69,29 @@ def _pointing(ds: xr.Dataset) -> SkyCoord:
         ds["DECLINATION"].to_numpy().astype(str),
         unit=(u.hourangle, u.deg),
     )
+
+
+def find_scanned_source(
+    scan: SDHDF, sky: SkyModel | None = None, radius: Quantity = 1 * u.deg
+) -> Source:
+    """Find the sky model source nearest the middle of a scan.
+
+    Args:
+        scan (SDHDF): The scan, e.g. one arm of a cross scan.
+        sky (SkyModel, optional): Sources to search. Defaults to the built-in
+            calibrators.
+        radius (Quantity, optional): Search radius. Defaults to 1 deg.
+
+    Returns:
+        Source: The nearest source.
+    """
+    pointing = _pointing(scan.beams[0].subbands[0].astronomy_dataset)
+    middle = pointing[len(pointing) // 2]
+    source = (SkyModel.builtin() if sky is None else sky).nearest(middle, radius)
+    if source is None:
+        msg = f"No sky model source within {radius} of {middle.to_string('hmsdms')}"
+        raise ValueError(msg)
+    return source
 
 
 def compute_scan_offsets(
@@ -572,8 +595,9 @@ def find_cross_scans(
 def solve_flux_scales(
     first_scan: SDHDF,
     second_scan: SDHDF,
-    source: Source,
+    source: Source | None = None,
     cold_sky: SDHDF | None = None,
+    sky: SkyModel | None = None,
     **kwargs: Any,
 ) -> dict[tuple[str, str], xr.Dataset]:
     """:func:`solve_flux_scale` for every band of a cross scan.
@@ -581,14 +605,19 @@ def solve_flux_scales(
     Args:
         first_scan (SDHDF): One arm.
         second_scan (SDHDF): The other arm.
-        source (Source): The flux calibrator.
+        source (Source, optional): The flux calibrator. Defaults to the
+            source in ``sky`` nearest the scan (:func:`find_scanned_source`).
         cold_sky (SDHDF, optional): A pointing with the diode on, with the
             same gain, to express the diode in Jy (:func:`add_noise_diode`).
+        sky (SkyModel, optional): Sources to find the calibrator in. Defaults
+            to the built-in calibrators.
         **kwargs: Passed to :func:`solve_flux_scale`.
 
     Returns:
         dict: Solutions keyed by (beam label, band label).
     """
+    if source is None:
+        source = find_scanned_source(first_scan, sky)
     solutions = {}
     for first in first_scan.subbands:
         key = (first.beam_label, first.label)
@@ -1081,3 +1110,36 @@ def measure_system_power(
     ).abs().gt(threshold)
     table["gain_state"] = table.groupby(["beam", "band"])["gain_step"].cumsum()
     return table.reset_index(drop=True)
+
+
+def write_solutions(
+    solutions: Mapping[tuple[str, str], xr.Dataset], path: str | Path
+) -> None:
+    """Write calibration solutions to one netCDF file.
+
+    Args:
+        solutions (Mapping): Solution for each (beam label, band label),
+            including any polarisation calibration.
+        path (str | Path): Output file.
+    """
+    tree = xr.DataTree.from_dict(
+        {f"{beam}/{band}": solution for (beam, band), solution in solutions.items()}
+    )
+    tree.to_netcdf(path, engine="h5netcdf")
+
+
+def read_solutions(path: str | Path) -> dict[tuple[str, str], xr.Dataset]:
+    """Read calibration solutions written by :func:`write_solutions`.
+
+    Args:
+        path (str | Path): The file.
+
+    Returns:
+        dict: Solutions keyed by (beam label, band label).
+    """
+    with xr.open_datatree(path, engine="h5netcdf") as tree:
+        return {
+            (str(node.parent.name), str(node.name)): node.to_dataset().load()
+            for node in tree.leaves
+            if node.parent is not None
+        }
