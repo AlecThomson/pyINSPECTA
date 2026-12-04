@@ -22,7 +22,7 @@ from typing import Any
 import astropy.units as u
 import numpy as np
 import pandas as pd
-from astropy.constants import c as speed_of_light
+from astropy.constants import c as speed_of_light  # ty: ignore[missing-module-member]
 from astropy.coordinates import SkyCoord
 from astropy.units import Quantity
 
@@ -383,7 +383,7 @@ def query_vizier(
     return rows
 
 
-def beam_polarisation(
+def integrate_beam_polarisation(
     components: pd.DataFrame,
     beam_fwhm: Quantity,
     reference_frequency: Quantity,
@@ -458,7 +458,7 @@ def fetch_spice_racs_polarisation(
             Defaults to 943.5 MHz, the SPICE-RACS DR2 centre frequency.
         server (str, optional): VizieR server or mirror.
         table (str, optional): VizieR table. Defaults to SPICE-RACS DR2.
-        min_snr (float, optional): See :func:`beam_polarisation`.
+        min_snr (float, optional): See :func:`integrate_beam_polarisation`.
 
     Returns:
         PolarisationModel: The summed polarisation.
@@ -468,7 +468,7 @@ def fetch_spice_racs_polarisation(
     if components.empty:
         msg = f"No {table} components within {2 * beam_fwhm} of {position}"
         raise ValueError(msg)
-    return beam_polarisation(
+    return integrate_beam_polarisation(
         components,
         beam_fwhm,
         reference_frequency,

@@ -49,7 +49,7 @@ dependencies = [
 # TODO: Require the spinifex release with the GNSS model once it is out
 ionosphere = ["spinifex >=2.0"]
 # rm-lite uses calendar versions, so pin a release
-polarisation = ["rm-lite ==2026.11.1; python_version >= '3.11'"]
+polarisation = ["rm-lite ==2026.12.0; python_version >= '3.11'"]
 test = [
     "sdhdf[polarisation,ionosphere]",
     "pytest >=6",
@@ -61,6 +61,7 @@ test = [
 dev = [
     "sdhdf[test]",
     "ruff >= 0.9.9",
+    "ty",
     "pre-commit",
     "sphinx >=4.2",
     "sphinx_mdinclude >=0.5",
@@ -89,6 +90,10 @@ Homepage = "https://github.com/AlecThomson/pyINSPECTA"
 Documentation = "https://pyinspecta.readthedocs.io"
 "Bug Tracker" = "https://github.com/AlecThomson/pyINSPECTA/issues"
 "SDHDF definition" = "https://doi.org/10.25919/q1hf-8p06"
+
+[tool.ty.analysis]
+# Only needed before Python 3.11
+allowed-unresolved-imports = ["tomli"]
 
 [tool.mypy]
 files = ["sdhdf", "tests"]

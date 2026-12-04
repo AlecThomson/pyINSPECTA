@@ -47,6 +47,13 @@ class LazyH5Array:
         return (type(self).__name__, self.filename, self.path, mtime)
 
 
+def _find_dataset(
+    group: h5py.Group | None, candidates: tuple[str, ...]
+) -> h5py.Dataset | None:
+    child = find_child(group, candidates)
+    return child if isinstance(child, h5py.Dataset) else None
+
+
 def read_lazy_array(dataset: h5py.Dataset, filename: Path) -> da.Array | np.ndarray:
     """A dask array reading ``dataset`` on demand, in chunks along the first axis."""
     if dataset.size == 0:
@@ -416,9 +423,9 @@ def read_band(
         raise KeyError(msg)
     astronomy = build_dataset(
         variables={"data": data},
-        freq_dataset=find_child(astro, astronomy_datasets["frequency"]),
-        flags_dataset=find_child(astro, astronomy_datasets["flags"]),
-        weights_dataset=find_child(astro, astronomy_datasets["weights"]),
+        freq_dataset=_find_dataset(astro, astronomy_datasets["frequency"]),
+        flags_dataset=_find_dataset(astro, astronomy_datasets["flags"]),
+        weights_dataset=_find_dataset(astro, astronomy_datasets["weights"]),
         table=_read_table(meta, "observation_parameters", band_tables),
         band_row=band_row,
         filename=filename,
@@ -440,9 +447,9 @@ def read_band(
     try:
         calibrator = build_dataset(
             variables=variables,
-            freq_dataset=find_child(cal, calibrator_datasets["frequency"]),
-            flags_dataset=find_child(cal, calibrator_datasets["flags"]),
-            weights_dataset=find_child(cal, calibrator_datasets["weights"]),
+            freq_dataset=_find_dataset(cal, calibrator_datasets["frequency"]),
+            flags_dataset=_find_dataset(cal, calibrator_datasets["flags"]),
+            weights_dataset=_find_dataset(cal, calibrator_datasets["weights"]),
             table=_read_table(meta, "calibrator_observation_parameters", band_tables),
             band_row=calibrator_band_row or band_row,
             filename=filename,

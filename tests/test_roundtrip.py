@@ -82,7 +82,9 @@ def test_processed_file_roundtrip(tmp_path):
     assert_same_dataset(
         sdhdf.subbands[0].astronomy_dataset, written.subbands[0].astronomy_dataset
     )
-    row = written.beams[0].band_parameters.table.iloc[0]
+    band_parameters = written.beams[0].band_parameters
+    assert band_parameters is not None
+    row = band_parameters.table.iloc[0]
     assert row["NUMBER_OF_CHANNELS"] == 64
     assert list(written.history["PROCESS"].iloc[-3:]) == [
         "sdhdf.flag_persistent_rfi",
