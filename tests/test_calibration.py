@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import xarray as xr
 from astropy.coordinates import SkyCoord
+from conftest import data_path
 
-from sdhdf import calibration
+from sdhdf import SDHDF, calibration
 from sdhdf.skymodel import FluxModel, Source
 
 SOURCE = Source(
@@ -151,6 +152,7 @@ def test_noise_diode_flux():
         make_scan((0.0, 1.0), (1.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
         SOURCE,
+        assume="gain",
     )
     # The scans are averaged onto the diode's 1 MHz channels
     assert solution.sizes["frequency"] == 128
@@ -165,6 +167,7 @@ def _solution():
         make_scan((0.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
         SOURCE,
+        assume="gain",
     )
 
 
@@ -232,3 +235,72 @@ def test_diode_off_despite_calibrator_data():
     )
     aa = calibrated["data"].sel(polarisation="AA").values
     assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+
+
+def test_assume_is_required():
+    with pytest.raises(TypeError):
+        calibration.noise_diode_flux(  # type: ignore[call-arg]
+            make_scan((1.0, 0.0)), make_scan((0.0, 1.0)), make_cold_sky(), SOURCE
+        )
+    with pytest.raises(ValueError, match="assume"):
+        calibration.noise_diode_flux(
+            make_scan((1.0, 0.0)),
+            make_scan((0.0, 1.0)),
+            make_cold_sky(),
+            SOURCE,
+            assume="tsys",
+        )
+
+
+def test_gain_change_between_calibrator_and_reference(caplog):
+    # Calibrator scanned at twice the gain of the diode reference
+    scans = (
+        make_scan((1.0, 0.0), gain=200.0),
+        make_scan((0.0, 1.0), gain=200.0, seed=2),
+    )
+    # The diode reference at half the gain: 500 counts off-source, 140 for the diode
+    cold = make_cold_sky(diode_jy=1.4, gain=100.0)
+    cold["off"][:] = 500.0
+    cold["on"] = cold["off"] + (make_cold_sky(diode_jy=1.4)["on"] - 1000.0)
+
+    gain = calibration.noise_diode_flux(*scans, cold, SOURCE, assume="gain")
+    assert "Off-source power differs" in caplog.text
+    assert gain["system_power_ratio"].sel(
+        polarisation="AA"
+    ).to_numpy() == pytest.approx(2, rel=1e-3)
+    assert gain["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        0.7, rel=5e-3
+    )
+
+    tsys = calibration.noise_diode_flux(
+        *scans, cold, SOURCE, assume="system_temperature"
+    )
+    assert tsys["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        1.4, rel=5e-3
+    )
+    assert tsys.attrs["assume"] == "system_temperature"
+
+
+def test_diode_override():
+    cold = make_cold_sky(diode_jy=1.4, gain=50.0)
+    # diode=False ignores the calibrator data and uses the calibration gain
+    ignored = calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=cold, diode=False
+    )
+    aa = ignored["data"].sel(polarisation="AA").to_numpy()
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+    with pytest.raises(ValueError, match="no diode signal"):
+        calibration.apply_flux_calibration(
+            _target(), _solution(), calibrator=make_cold_sky(diode_jy=0.0), diode=True
+        )
+    with pytest.raises(ValueError, match="no calibrator data"):
+        calibration.apply_flux_calibration(_target(), _solution(), diode=True)
+
+
+def test_system_power():
+    obs = SDHDF.from_file(data_path("sdhdf_v4.0.hdf"))
+    table = calibration.system_power([obs, obs])
+    n_bands = len(obs.subbands)
+    assert len(table) == 2 * n_bands
+    assert table["AA_ratio"].isna().sum() == n_bands
+    assert table["AA_ratio"].dropna().to_numpy() == pytest.approx(1)

@@ -303,7 +303,11 @@ class SubBand:
         )
 
     def calibrate(
-        self, solution: xr.Dataset, unit: str = "Jy", duty_cycle: float = 0.5
+        self,
+        solution: xr.Dataset,
+        unit: str = "Jy",
+        duty_cycle: float = 0.5,
+        diode: bool | None = None,
     ) -> SubBand:
         """Flux calibrate the astronomy data.
 
@@ -317,6 +321,9 @@ class SubBand:
             unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to 0.5.
+            diode (bool, optional): Override whether the diode was on. None
+                (the default) detects it from the calibrator data; use False
+                for files whose calibration metadata is wrong.
 
         Returns:
             SubBand: The calibrated band.
@@ -329,6 +336,7 @@ class SubBand:
                 calibrator=self.calibrator_dataset,
                 unit=unit,
                 duty_cycle=duty_cycle,
+                diode=diode,
             ),
         )
 
