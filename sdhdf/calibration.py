@@ -985,7 +985,7 @@ def system_power(
 
     Each observation is compared with the most recent of the previous
     ``lookback`` observations of the band that covers the same sky, such as
-    a neighbouring survey scan or a repeated track, pointing by pointing.
+    a neighbouring science target scan or a repeated track, pointing by pointing.
     Steps already counted in between are divided out. Without any overlap,
     the start of the observation is compared with the end of the previous
     one, which is only reliable when they are close in time, on the sky and
