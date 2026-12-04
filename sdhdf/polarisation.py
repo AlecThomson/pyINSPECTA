@@ -13,17 +13,25 @@ so that AA and BB are each half the Stokes I of an unpolarised source.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import astropy.units as u
 import numpy as np
+import pandas as pd
 import xarray as xr
 from astropy.constants import c as speed_of_light
 from astropy.coordinates import AltAz, EarthLocation
 from astropy.time import Time
 from astropy.units import Quantity
+from numpy.typing import NDArray
 
+from sdhdf import calibration
 from sdhdf.calibration import interp_frequency
+
+if TYPE_CHECKING:
+    from sdhdf.sdhdf import SDHDF
+    from sdhdf.skymodel import Source
 
 
 def xy_phase(diode_counts: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
@@ -52,6 +60,7 @@ def stokes_parameters(
     astronomy: xr.Dataset,
     phase: xr.DataArray,
     feed_angle: Quantity = 45 * u.deg,
+    leakage: xr.DataArray | None = None,
 ) -> xr.Dataset:
     """Convert flux-calibrated AA, BB, CR and CI to IAU Stokes I, Q, U and V.
 
@@ -69,6 +78,9 @@ def stokes_parameters(
         phase (xr.DataArray): Instrumental phase from :func:`xy_phase`.
         feed_angle (Quantity, optional): Position angle of receptor A from
             the vertical, north through east. Defaults to 45 deg.
+        leakage (xr.DataArray, optional): Instrumental polarisation from
+            :func:`instrumental_polarisation`, removed in the feed frame
+            before rotating onto the sky.
 
     Returns:
         xr.Dataset: The dataset with ``data`` in I, Q, U and V.
@@ -92,11 +104,19 @@ def stokes_parameters(
     )
     cross = (cr + 1j * ci) * np.exp(-1j * phase)
     feed_linear = (aa - bb) + 2j * cross.real
+    circular = 2 * cross.imag
+    if leakage is not None:
+        leak = interp_frequency(leakage, data["frequency"])
+        feed_linear = feed_linear - (
+            leak.sel(polarisation="Q", drop=True)
+            + 1j * leak.sel(polarisation="U", drop=True)
+        ) * (aa + bb)
+        circular = circular - leak.sel(polarisation="V", drop=True) * (aa + bb)
     angle = np.deg2rad(astronomy["PARALLACTIC_ANGLE"]) + feed_angle.to_value(u.rad)
     # A mirror image of the feed frame, rotated onto the sky
     sky_linear = np.conj(feed_linear) * np.exp(2j * angle)
     stokes = xr.concat(
-        [aa + bb, sky_linear.real, sky_linear.imag, 2 * cross.imag],
+        [aa + bb, sky_linear.real, sky_linear.imag, circular],
         dim=xr.DataArray(["I", "Q", "U", "V"], dims="polarisation"),
     )
     stokes = stokes.transpose(*data.dims).astype(data.dtype).assign_attrs(data.attrs)
@@ -194,3 +214,273 @@ def remove_faraday_rotation(
     )
     derotated = derotated.transpose(*data.dims).astype(data.dtype)
     return stokes.assign(data=derotated.assign_attrs(data.attrs))
+
+
+def source_stokes(
+    first: SDHDF,
+    second: SDHDF,
+    source: Source,
+    solutions: Mapping[tuple[str, str], xr.Dataset],
+    feed_angle: Quantity = 45 * u.deg,
+    diode: bool | None = None,
+    leakage: xr.DataArray | None = None,
+) -> xr.Dataset:
+    """IAU Stokes spectrum of a source from the two arms of a cross scan.
+
+    Each arm is flux calibrated, the beam is fitted to AA, BB, CR and CI, and
+    the peak is converted to Stokes parameters at the mean parallactic angle
+    of the two arms.
+
+    Args:
+        first (SDHDF): One arm.
+        second (SDHDF): The other arm.
+        source (Source): The source scanned.
+        solutions (Mapping): Flux solution for each (beam label, band label),
+            with the diode ``counts``.
+        feed_angle (Quantity, optional): See :func:`stokes_parameters`.
+        diode (bool, optional): Override whether the diode was on.
+        leakage (xr.DataArray, optional): See :func:`stokes_parameters`.
+
+    Returns:
+        xr.Dataset: ``stokes`` (polarisation, frequency) in Jy and its
+        ``stokes_error`` (polarisation, frequency), for every band of the
+        first beam, with the source name, ``mjd``, ``parallactic_angle``,
+        ``azimuth``, ``elevation`` and ``feed_angle`` (deg) in the attributes.
+    """
+    bands = []
+    for band in first.beams[0].subbands:
+        key = (band.beam_label, band.label)
+        arms = [band, second[band.beam_label][band.label]]
+        calibrated = [arm.calibrate(solutions[key], diode=diode) for arm in arms]
+        fits = [
+            calibration.fit_cross_scan(arm.astronomy_dataset, source.position)
+            for arm in calibrated
+        ]
+        peak = calibration.cross_scan_peak(*fits)
+        counts = calibration.observation_diode_counts(
+            band.calibrator_dataset, solutions[key], diode
+        )
+        phase = xy_phase(
+            solutions[key]["counts"] if counts is None else counts, peak["frequency"]
+        )
+        datasets = [arm.astronomy_dataset for arm in calibrated]
+        parallactic = float(
+            np.mean([float(ds["PARALLACTIC_ANGLE"].mean()) for ds in datasets])
+        )
+        peaks = xr.Dataset(
+            {
+                name: peak[name]
+                .expand_dims(time=[0.0], bin=[0])
+                .transpose("time", "polarisation", "frequency", "bin")
+                .assign_attrs(units="Jy")
+                for name in ("peak", "peak_error")
+            },
+            coords={"PARALLACTIC_ANGLE": ("time", [parallactic])},
+        )
+        stokes = stokes_parameters(
+            peaks.rename(peak="data"), phase, feed_angle, leakage
+        )
+        # Each Stokes parameter is a sum of two products, so its error is
+        # about sqrt(2) times theirs.
+        error = np.sqrt(2) * peaks["peak_error"].median("polarisation")
+        bands.append(
+            xr.Dataset(
+                {
+                    "stokes": stokes["data"].isel(time=0, bin=0, drop=True),
+                    "stokes_error": error.isel(time=0, bin=0, drop=True).broadcast_like(
+                        stokes["data"].isel(time=0, bin=0, drop=True)
+                    ),
+                }
+            )
+        )
+    first_data = first.beams[0].subbands[0].astronomy_dataset
+    return (
+        xr.concat(bands, dim="frequency")
+        .sortby("frequency")
+        .assign_attrs(
+            source=source.name,
+            mjd=float(first_data["time"].mean()),
+            parallactic_angle=parallactic,
+            azimuth=float(first_data["AZIMUTH_ANGLE"].mean()),
+            elevation=float(first_data["ELEVATION_ANGLE"].mean()),
+            feed_angle=feed_angle.to_value(u.deg),
+        )
+    )
+
+
+def instrumental_polarisation(stokes: xr.Dataset) -> xr.DataArray:
+    """Instrumental polarisation in the feed frame, from an unpolarised source.
+
+    The leakage is fixed to the feed, so it is measured there: the source's
+    Stokes parameters are rotated back by the parallactic and feed angles and
+    divided by Stokes I. Pass the result as ``leakage`` to
+    :func:`stokes_parameters`, :func:`source_stokes` or ``to_stokes``. It
+    should come from the same session as the data it corrects.
+
+    Args:
+        stokes (xr.Dataset): :func:`source_stokes` of an unpolarised source,
+            without a leakage correction.
+
+    Returns:
+        xr.DataArray: Fractional Q, U and V in the feed frame (polarisation,
+        frequency).
+    """
+    data = stokes["stokes"]
+    total = data.sel(polarisation="I", drop=True)
+    angle = np.deg2rad(stokes.attrs["parallactic_angle"] + stokes.attrs["feed_angle"])
+    sky_linear = data.sel(polarisation="Q", drop=True) + 1j * data.sel(
+        polarisation="U", drop=True
+    )
+    feed_linear = np.conj(sky_linear * np.exp(-2j * angle)) / total
+    leakage: xr.DataArray = xr.concat(
+        [
+            feed_linear.real,
+            feed_linear.imag,
+            data.sel(polarisation="V", drop=True) / total,
+        ],
+        dim=xr.DataArray(["Q", "U", "V"], dims="polarisation"),
+    )
+    return leakage.transpose("polarisation", "frequency").assign_attrs(
+        source=stokes.attrs.get("source", ""), mjd=stokes.attrs.get("mjd")
+    )
+
+
+def _rm_synthesis_peak(
+    frequency_hz: NDArray[np.float64],
+    fractional: NDArray[np.complex128],
+    error: NDArray[np.float64],
+    reference_sq: float,
+    max_rotation_measure: float,
+) -> dict[str, float]:
+    from rm_lite.tools_1d.rmsynth import run_rmsynth  # noqa: PLC0415 optional
+
+    result = run_rmsynth(
+        frequency_hz,
+        fractional,
+        error * (1 + 1j),
+        phi_max_radm2=max_rotation_measure,
+        lam_sq_0_m2=reference_sq,
+        ignore_stokes_i=True,
+    )
+    row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
+    return row
+
+
+def fit_rotation_measure(
+    stokes: xr.Dataset,
+    reference_frequency: Quantity,
+    max_rotation_measure: float = 1000.0,
+    clip: float = 5.0,
+) -> dict[str, float]:
+    """Rotation measure and angle of a source from the peak of its Faraday spectrum.
+
+    Runs RM synthesis with rm-lite (``pip install sdhdf[polarisation]``) on the
+    fractional polarisation, drops channels more than ``clip`` times the
+    median absolute residual from the peak (e.g. RFI) and runs it again.
+
+    Args:
+        stokes (xr.Dataset): Result of :func:`source_stokes`.
+        reference_frequency (Quantity): Frequency to give the angle at.
+        max_rotation_measure (float, optional): Largest rotation measure
+            searched, in rad/m2. Defaults to 1000.
+        clip (float, optional): Outlier threshold. Defaults to 5.
+
+    Returns:
+        dict: ``rotation_measure`` and its error (rad/m2), ``angle`` at
+        ``reference_frequency`` east of north and its error (deg), and the
+        linearly polarised ``fraction`` at the peak.
+    """
+    try:
+        import rm_lite  # noqa: F401, PLC0415 optional
+    except ImportError as missing:
+        msg = "Install rm-lite for RM synthesis: pip install sdhdf[polarisation]"
+        raise ImportError(msg) from missing
+    data = stokes["stokes"]
+    frequency = data["frequency"].to_numpy() * u.MHz
+    wavelength_sq = (speed_of_light / frequency).to_value(u.m) ** 2
+    reference_sq = float((speed_of_light / reference_frequency).to_value(u.m) ** 2)
+    total = data.sel(polarisation="I").to_numpy()
+    fractional = (
+        data.sel(polarisation="Q") + 1j * data.sel(polarisation="U")
+    ).to_numpy() / total
+    error = stokes["stokes_error"].sel(polarisation="Q").to_numpy() / total
+    good = np.isfinite(fractional) & (error > 0) & (total > 0)
+    frequency_hz = frequency.to_value(u.Hz)[good]
+    fractional, error = fractional[good], error[good]
+    peak = _rm_synthesis_peak(
+        frequency_hz, fractional, error, reference_sq, max_rotation_measure
+    )
+    model = (peak["peak_q_fit"] + 1j * peak["peak_u_fit"]) * np.exp(
+        2j * peak["peak_rm_fit"] * (wavelength_sq[good] - reference_sq)
+    )
+    residual = np.abs(fractional - model)
+    keep = residual < clip * np.median(residual)
+    peak = _rm_synthesis_peak(
+        frequency_hz[keep],
+        fractional[keep],
+        error[keep],
+        reference_sq,
+        max_rotation_measure,
+    )
+    return {
+        "rotation_measure": peak["peak_rm_fit"],
+        "rotation_measure_error": peak["peak_rm_fit_error"],
+        "angle": peak["peak_pa_fit_deg"],
+        "angle_error": peak["peak_pa_fit_deg_error"],
+        "fraction": peak["peak_pi_fit"],
+    }
+
+
+def angle_offsets(
+    measurements: Sequence[tuple[Source, xr.Dataset]],
+    ionospheric_rotation_measures: Sequence[float] | None = None,
+) -> pd.DataFrame:
+    """Error in polarisation angle from sources of known polarisation.
+
+    Each source's rotation measure and angle are fitted (:func:`fit_rotation_measure`)
+    and compared with its sky model at the model's reference frequency, after
+    taking off the ionospheric rotation. Subtract the median ``offset`` from
+    the feed angle given to :func:`stokes_parameters`.
+
+    Args:
+        measurements (Sequence): (source, :func:`source_stokes` result) pairs.
+            Sources need a :class:`~sdhdf.skymodel.PolarisationModel`.
+        ionospheric_rotation_measures (Sequence[float], optional): Ionospheric
+            rotation measure (rad/m2) for each measurement, e.g. from
+            :func:`ionospheric_rotation_measure`. Defaults to none.
+
+    Returns:
+        pd.DataFrame: One row per measurement, with the measured and model
+        ``fraction``, ``angle`` (deg) and ``rotation_measure`` (rad/m2), the
+        measured errors, and the angle ``offset`` (measured - model, deg).
+    """
+    ionosphere = ionospheric_rotation_measures or [0.0] * len(measurements)
+    rows = []
+    for (source, stokes), rm_ion in zip(measurements, ionosphere, strict=True):
+        model = source.polarisation
+        if model is None:
+            msg = f"No polarisation model for {source.name}"
+            raise ValueError(msg)
+        fit = fit_rotation_measure(stokes, model.reference_frequency)
+        reference_sq = (speed_of_light / model.reference_frequency).to_value(u.m) ** 2
+        intrinsic = fit["angle"] - np.degrees(rm_ion * reference_sq)
+        offset = (intrinsic - model.angle.to_value(u.deg) + 90) % 180 - 90
+        rows.append(
+            {
+                "source": source.name,
+                "mjd": stokes.attrs["mjd"],
+                "parallactic_angle": stokes.attrs["parallactic_angle"],
+                "fraction": fit["fraction"],
+                "model_fraction": model.fraction,
+                "angle": intrinsic,
+                "angle_error": fit["angle_error"],
+                "model_angle": model.angle.to_value(u.deg),
+                "rotation_measure": fit["rotation_measure"] - rm_ion,
+                "rotation_measure_error": fit["rotation_measure_error"],
+                "model_rotation_measure": None
+                if model.rotation_measure is None
+                else model.rotation_measure.to_value(u.rad / u.m**2),
+                "offset": offset,
+            }
+        )
+    return pd.DataFrame(rows)
