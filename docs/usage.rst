@@ -9,3 +9,4 @@ Usage and Examples
     examples/demo.ipynb
     examples/calibration.ipynb
     examples/calibration_problems.ipynb
+    examples/pegasus.ipynb

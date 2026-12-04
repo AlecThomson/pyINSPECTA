@@ -9,3 +9,16 @@ reference_frequency = "1.0 GHz"
 log_coefficients = [1.361, -1.195, 0.07434]
 mjd = 55613.28484
 reference = "ATCA calibrator database (16cm)"
+
+[[source]]
+name = "PKS 0043-424"
+aliases = ["0043-424", "0043"]
+ra = "0:46:17.750"
+dec = "-42:07:51.50"
+
+[source.polarisation]
+reference_frequency = "943.5 MHz"
+fraction = 0.150
+angle = "151.4 deg"
+rotation_measure = "3.33 rad / m2"
+reference = "SPICE-RACS DR2 (Thomson et al. 2026; VizieR J/other/PASA/43.89/srdr2), summed over a 21 arcmin beam by fetch_spice_racs_polarisation"
