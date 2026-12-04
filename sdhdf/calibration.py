@@ -365,12 +365,27 @@ def load_gain_elevation_curves(path: str | Path | None = None) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _nearest_curves(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
-    """The curve nearest in time to ``mjd`` at each frequency, by frequency."""
-    nearest = curves.loc[
-        (curves["mjd"] - mjd).abs().groupby(curves["frequency"]).idxmin()
-    ]
-    return nearest.sort_values("frequency")
+def select_curve_set(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
+    """The complete set of gain-elevation curves measured nearest in time to ``mjd``.
+
+    A set is the curves measured on one date. It is complete when it spans
+    the frequencies of all the curves. Curves from different dates are never
+    mixed, since interpolating between them in frequency creates gain
+    structure that neither set has.
+
+    Args:
+        curves (pd.DataFrame): Result of :func:`load_gain_elevation_curves`.
+        mjd (float): Epoch of the observation.
+
+    Returns:
+        pd.DataFrame: The curves of the chosen set, by frequency.
+    """
+    low, high = curves["frequency"].min(), curves["frequency"].max()
+    spans = curves.groupby("mjd")["frequency"].agg(["min", "max"])
+    complete = spans.index[(spans["min"] <= low) & (spans["max"] >= high)]
+    nearest = complete[np.argmin(np.abs(complete.to_numpy() - mjd))]
+    chosen: pd.DataFrame = curves[curves["mjd"] == nearest]
+    return chosen.sort_values("frequency")
 
 
 def compute_relative_gain(
@@ -379,23 +394,23 @@ def compute_relative_gain(
     mjd: float,
     curves: pd.DataFrame,
 ) -> NDArray[np.float64]:
-    """Dish gain relative to its peak, from the curves nearest in time to ``mjd``.
+    """Dish gain relative to its peak, from the curve set nearest in time to ``mjd``.
 
-    Curves are extrapolated beyond their fitted elevation ranges, and
-    interpolated linearly in frequency, held flat beyond the lowest and
-    highest.
+    The set is chosen by :func:`select_curve_set`. Curves are extrapolated
+    beyond their fitted elevation ranges, and interpolated linearly in
+    frequency, held flat beyond the lowest and highest.
 
     Args:
         elevation (NDArray): Elevations in degrees.
         frequency (Quantity): Frequencies.
-        mjd (float): Epoch, to pick between curves at the same frequency.
+        mjd (float): Epoch, to pick the curve set.
         curves (pd.DataFrame): Result of :func:`load_gain_elevation_curves`.
 
     Returns:
         NDArray: Relative gain (elevation, frequency).
     """
     elevation = np.atleast_1d(np.asarray(elevation, dtype=float))
-    nearest = _nearest_curves(curves, mjd)
+    nearest = select_curve_set(curves, mjd)
     by_elevation = np.array(
         [
             np.polynomial.polynomial.polyval(elevation, coefficients)
@@ -498,14 +513,19 @@ def solve_flux_scale(
     )
     elevation = float(np.mean([float(_elevation(scan).mean()) for scan in scans]))
     grid = np.arange(0, 90.5, 0.5)
-    nearest = _nearest_curves(curves, scan_mjd)
-    fitted = [nearest["elevation_min"].max(), nearest["elevation_max"].min()]
+    curve_set = select_curve_set(curves, scan_mjd)
+    fitted = [curve_set["elevation_min"].max(), curve_set["elevation_max"].min()]
+    curve_date = Time(float(curve_set["mjd"].iloc[0]), format="mjd").iso[:10]
     gain = xr.DataArray(
         compute_relative_gain(grid, frequency, scan_mjd, curves),
         dims=("elevation", "frequency"),
         coords={"elevation": grid, "frequency": peak["frequency"]},
-        attrs={"fitted_elevation": [float(x) for x in fitted]},
+        attrs={
+            "fitted_elevation": [float(x) for x in fitted],
+            "curve_date": curve_date,
+        },
     )
+    logger.info(f"Gain-elevation curves measured {curve_date}")
     _warn_outside_fit(xr.DataArray(elevation), gain, source.name)
     at_calibrator = gain.interp(elevation=elevation)
     logger.info(

@@ -657,6 +657,13 @@ class SDHDF:
             )
         )
         used = [solutions[(sb.beam_label, sb.label)].attrs for sb in self.subbands]
+        curve_dates = {
+            solution["relative_gain"].attrs.get("curve_date", "unknown")
+            for solution in (
+                solutions[(sb.beam_label, sb.label)] for sb in self.subbands
+            )
+            if "relative_gain" in solution
+        }
         transferred = sorted(
             {
                 f"{a['transferred_to_mjd']:.5f}"
@@ -678,6 +685,7 @@ class SDHDF:
                     sorted({f"{a['scan_mjd']:.5f}" for a in used})
                 ),
                 "elevation_corrected": str(all("elevation" in a for a in used)),
+                "gain_curves": ", ".join(sorted(curve_dates)) or "none",
                 "transferred_to_mjd": ", ".join(transferred) or "none",
             },
         )

@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 from astropy.coordinates import SkyCoord
+from astropy.time import Time
 from conftest import data_path
 
 from sdhdf import SDHDF, calibration
@@ -392,6 +393,30 @@ def test_gain_elevation_curves():
     assert gain[0, 1] == pytest.approx(0.8967 + 0.003175 * 20 - 2.439e-5 * 20**2)
     assert gain[0, 1] < gain[1, 1]
     assert gain[:, 0] == pytest.approx(gain[:, 1])
+
+
+@pytest.mark.parametrize(
+    ("date", "expected"),
+    [
+        ("2021-06-01", "2023-03-01"),
+        ("2023-06-01", "2023-03-01"),
+        ("2024-01-03", "2023-10-01"),
+        ("2026-11-01", "2023-10-01"),
+    ],
+)
+def test_gain_curves_come_from_one_complete_set(date, expected):
+    curves = calibration.load_gain_elevation_curves()
+    chosen = calibration.select_curve_set(curves, Time(date).mjd)
+    assert set(chosen["mjd"]) == {Time(expected).mjd}
+    assert list(chosen["frequency"]) == [1408, 3200, 3968]
+    # Between 1408 and 3200 MHz the gain follows that set alone
+    gain = calibration.compute_relative_gain(
+        np.array([31.0]), [3100] * u.MHz, Time(date).mjd, curves
+    )
+    by_set = calibration.compute_relative_gain(
+        np.array([31.0]), [3100] * u.MHz, Time(date).mjd, chosen
+    )
+    assert gain == pytest.approx(by_set)
 
 
 def test_gain_elevation_warns_outside_fit(tmp_path, caplog):
