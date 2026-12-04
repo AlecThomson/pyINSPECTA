@@ -46,6 +46,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# TODO: Require the spinifex release with the GNSS model once it is out
+ionosphere = ["spinifex >=2.0"]
 test = [
     "pytest >=6",
     "pytest-cov >=3",
