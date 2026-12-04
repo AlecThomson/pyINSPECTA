@@ -18,6 +18,7 @@ from sdhdf._version import version as __version__
 from sdhdf.constants import DATA_DIMS, LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
+from sdhdf.schema import polarisation_labels
 
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF, Beam, SubBand
@@ -244,6 +245,10 @@ def band_parameters_row(
     """This band's band_parameters row, updated to describe the data as written."""
     freq = np.asarray(ds["frequency"].to_numpy(), dtype=float)
     pols = [str(p) for p in ds["polarisation"].to_numpy()]
+    pol_type = original.get("POLARISATION_TYPE")
+    # Keep the file's spelling unless the products changed, e.g. to Stokes
+    if pol_type is None or list(polarisation_labels(pol_type, len(pols))) != pols:
+        pol_type = "".join(pols)
     row = dict(original)
     row.update(
         {
@@ -255,7 +260,7 @@ def band_parameters_row(
             "HIGH_FREQUENCY": float(np.max(freq)),
             "NUMBER_OF_CHANNELS": int(ds.sizes["frequency"]),
             "NUMBER_OF_POLARISATIONS": len(pols),
-            "POLARISATION_TYPE": original.get("POLARISATION_TYPE") or "".join(pols),
+            "POLARISATION_TYPE": pol_type,
             "NUMBER_OF_INTEGRATIONS": int(ds.sizes["time"]),
             "NUMBER_OF_BINS": int(ds.sizes.get("bin", ds.sizes.get("cal_bin", 1))),
         }

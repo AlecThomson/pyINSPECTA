@@ -539,3 +539,22 @@ def test_solution_netcdf_roundtrip(tmp_path):
         )
         assert read.attrs["calibrator"] == "test"
         assert "relative_gain" in read
+
+
+def test_to_stokes_sdhdf():
+    first = _sdhdf(make_scan((1.0, 0.0)))
+    second = _sdhdf(make_scan((0.0, 1.0), seed=2))
+    cold_sky = SDHDF(
+        first.metadata,
+        [Beam("beam_0", [SubBand("band_0", "beam_0", _target(), make_cold_sky())])],
+    )
+    solutions = calibration.scan_flux_scales(first, second, SOURCE, cold_sky=cold_sky)
+    target = _target().assign_coords(
+        PARALLACTIC_ANGLE=("time", np.zeros(_target().sizes["time"]))
+    )
+    stokes = _sdhdf(target).calibrate(solutions).to_stokes(solutions)
+    data = stokes["beam_0"]["band_0"].astronomy_dataset["data"]
+    assert list(data["polarisation"].to_numpy()) == ["I", "Q", "U", "V"]
+    assert data.sel(polarisation="I").to_numpy() == pytest.approx(23.0, rel=5e-3)
+    assert np.abs(data.sel(polarisation=["Q", "U", "V"]).to_numpy()).max() < 0.05
+    assert "sdhdf.to_stokes" in stokes.history.iloc[-1].to_numpy().astype(str)
