@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import astropy.units as u
 import dask
 import h5py
 import matplotlib.pyplot as plt
@@ -17,7 +18,7 @@ from astropy.units import Quantity
 from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
-from sdhdf import averaging, calibration, flagging, history
+from sdhdf import averaging, calibration, flagging, history, polarisation
 from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -340,6 +341,40 @@ class SubBand:
             ),
         )
 
+    def to_stokes(
+        self,
+        solution: xr.Dataset,
+        feed_angle: Quantity = 45 * u.deg,
+        diode: bool | None = None,
+    ) -> SubBand:
+        """Convert flux-calibrated data to IAU Stokes I, Q, U and V.
+
+        See :func:`sdhdf.polarisation.stokes_parameters`. The phase between
+        the receptors comes from the band's own diode signal, or from the
+        diode at calibration when the diode was off.
+
+        Args:
+            solution (xr.Dataset): Flux solution with the diode ``counts``,
+                e.g. from :func:`sdhdf.calibration.add_noise_diode`.
+            feed_angle (Quantity, optional): Position angle of receptor A from
+                the vertical. Defaults to 45 deg.
+            diode (bool, optional): Override whether the diode was on.
+
+        Returns:
+            SubBand: The band in Stokes parameters.
+        """
+        counts = calibration.observation_diode_counts(
+            self.calibrator_dataset, solution, diode
+        )
+        if counts is None:
+            counts = solution["counts"]
+        ds = self.astronomy_dataset
+        phase = polarisation.xy_phase(counts, ds["frequency"])
+        return replace(
+            self,
+            astronomy_dataset=polarisation.stokes_parameters(ds, phase, feed_angle),
+        )
+
 
 def _select_polarisation(ds: xr.Dataset, polarisation: int | str) -> xr.Dataset:
     if isinstance(polarisation, str):
@@ -616,6 +651,37 @@ class SDHDF:
                 "elevation_corrected": str(all("elevation" in a for a in used)),
                 "transferred_to_mjd": ", ".join(transferred) or "none",
             },
+        )
+
+    def to_stokes(
+        self,
+        solutions: Mapping[tuple[str, str], xr.Dataset],
+        feed_angle: Quantity = 45 * u.deg,
+        diode: bool | None = None,
+    ) -> SDHDF:
+        """Convert every flux-calibrated band to IAU Stokes parameters.
+
+        See :meth:`SubBand.to_stokes`.
+
+        Args:
+            solutions (Mapping): Solution for each (beam label, band label),
+                with the diode ``counts``.
+            feed_angle (Quantity, optional): Position angle of receptor A from
+                the vertical. Defaults to 45 deg.
+            diode (bool, optional): Override whether the diode was on.
+
+        Returns:
+            SDHDF: The copy in Stokes parameters.
+        """
+        stokes = self.map_subbands(
+            lambda sb: sb.to_stokes(
+                solutions[(sb.beam_label, sb.label)], feed_angle, diode
+            )
+        )
+        return stokes.with_history(
+            "sdhdf.to_stokes",
+            "Converted to IAU Stokes parameters",
+            {"feed_angle": str(feed_angle.to(u.deg)), "diode": str(diode)},
         )
 
     def load(self, progress: bool = True) -> SDHDF:

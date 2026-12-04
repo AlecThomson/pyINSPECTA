@@ -749,7 +749,7 @@ def _products_scale(auto: xr.DataArray, polarisations: xr.DataArray) -> xr.DataA
     return xr.concat(scales, dim=polarisations)
 
 
-def _interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
+def interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
     """Interpolate onto ``frequency``, holding the edge values for half a channel."""
     grid = np.asarray(arr["frequency"].to_numpy())
     half = 0.5 * float(np.median(np.abs(np.diff(grid))))
@@ -788,12 +788,12 @@ def flux_scale(
         counts = diode_counts.interp(frequency=solution["frequency"])
         auto = (solution["noise_diode"] / counts).sel(polarisation=["AA", "BB"])
         per_count = _products_scale(auto, solution["polarisation"])
-    scale = _interp_frequency(per_count, frequency)
+    scale = interp_frequency(per_count, frequency)
     if unit == "Jy":
         return scale
     if unit == "K":
         frequency_unit = u.Unit(solution["frequency"].attrs.get("units", "MHz"))
-        solid_angle = _interp_frequency(solution["beam_solid_angle"], frequency)
+        solid_angle = interp_frequency(solution["beam_solid_angle"], frequency)
         # Rayleigh-Jeans main-beam brightness temperature
         jy_to_k = (1 * u.Jy).to_value(
             u.K,
@@ -807,6 +807,45 @@ def flux_scale(
         )
     msg = f"Unknown unit '{unit}', expected 'Jy' or 'K'"
     raise ValueError(msg)
+
+
+def observation_diode_counts(
+    calibrator: xr.Dataset | None, solution: xr.Dataset, diode: bool | None = None
+) -> xr.DataArray | None:
+    """The diode signal of an observation, if the diode was on.
+
+    Args:
+        calibrator (xr.Dataset, optional): The observation's calibrator data.
+        solution (xr.Dataset): Flux solution with the diode ``counts`` at
+            calibration.
+        diode (bool, optional): None detects the diode, False ignores it and
+            True requires it.
+
+    Returns:
+        xr.DataArray | None: On - off counts (polarisation, frequency), or None.
+
+    Raises:
+        ValueError: If ``diode`` is True and no diode signal is detected.
+    """
+    if diode is True and calibrator is None:
+        msg = "diode=True but there is no calibrator data"
+        raise ValueError(msg)
+    if calibrator is None or diode is False:
+        return None
+    diode_counts = noise_diode_counts(calibrator)
+    # Some files record calibrator data while the diode was not switching
+    own = float(np.nanmedian(diode_counts.sel(polarisation="AA").to_numpy()))
+    expected = float(np.nanmedian(solution["counts"].sel(polarisation="AA").to_numpy()))
+    if own > 0.1 * expected:
+        return diode_counts
+    if diode is True:
+        msg = f"diode=True but no diode signal detected ({own:.3g} counts)"
+        raise ValueError(msg)
+    logger.warning(
+        f"Noise diode not detected in the calibrator data ({own:.3g} counts, "
+        f"{expected:.3g} at calibration); using the gain from calibration"
+    )
+    return None
 
 
 def apply_flux_calibration(
@@ -845,33 +884,14 @@ def apply_flux_calibration(
         ValueError: If ``diode`` is True and no diode signal is detected.
     """
     data = astronomy["data"]
-    diode_counts = None
-    if diode is True and calibrator is None:
-        msg = "diode=True but there is no calibrator data"
-        raise ValueError(msg)
-    if calibrator is not None and diode is not False:
-        diode_counts = noise_diode_counts(calibrator)
-        # Some files record calibrator data while the diode was not switching
-        own = float(np.nanmedian(diode_counts.sel(polarisation="AA").to_numpy()))
-        expected = float(
-            np.nanmedian(solution["counts"].sel(polarisation="AA").to_numpy())
-        )
-        if not own > 0.1 * expected:
-            if diode is True:
-                msg = f"diode=True but no diode signal detected ({own:.3g} counts)"
-                raise ValueError(msg)
-            logger.warning(
-                f"Noise diode not detected in the calibrator data ({own:.3g} counts, "
-                f"{expected:.3g} at calibration); using the gain from calibration"
-            )
-            diode_counts = None
+    diode_counts = observation_diode_counts(calibrator, solution, diode)
     if diode_counts is not None:
-        diode_in_data = _interp_frequency(diode_counts, astronomy["frequency"])
+        diode_in_data = interp_frequency(diode_counts, astronomy["frequency"])
         data = data - duty_cycle * diode_in_data.sel(polarisation=data["polarisation"])
     scale = flux_scale(solution, astronomy["frequency"], diode_counts, unit=unit)
     calibrated = data * scale.sel(polarisation=data["polarisation"])
     if "relative_gain" in solution:
-        gain = _interp_frequency(solution["relative_gain"], astronomy["frequency"])
+        gain = interp_frequency(solution["relative_gain"], astronomy["frequency"])
         calibrated = calibrated / gain.interp(elevation=_elevation(astronomy))
     calibrated = calibrated.astype(astronomy["data"].dtype)
     attrs = {**astronomy["data"].attrs, "units": unit}
