@@ -13,6 +13,8 @@ repos:
     rev: "v5.0.0"
     hooks:
       - id: check-added-large-files
+        # Reduced public observations for the docs notebooks
+        exclude: ^docs/examples/data/
       - id: check-case-conflict
       - id: check-merge-conflict
       - id: check-symlinks
