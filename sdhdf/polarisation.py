@@ -31,7 +31,7 @@ from sdhdf.calibration import interpolate_to_frequency
 
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF
-    from sdhdf.skymodel import Source
+    from sdhdf.skymodel import SkyModel, Source
 
 
 def measure_xy_phase(
@@ -221,8 +221,9 @@ def remove_faraday_rotation(
 def measure_source_stokes(
     first: SDHDF,
     second: SDHDF,
-    source: Source,
     solutions: Mapping[tuple[str, str], xr.Dataset],
+    source: Source | None = None,
+    sky: SkyModel | None = None,
     feed_angle: Quantity = 45 * u.deg,
     diode: bool | None = None,
     leakage: xr.DataArray | None = None,
@@ -236,9 +237,12 @@ def measure_source_stokes(
     Args:
         first (SDHDF): One arm.
         second (SDHDF): The other arm.
-        source (Source): The source scanned.
         solutions (Mapping): Flux solution for each (beam label, band label),
             with the diode ``counts``.
+        source (Source, optional): The source scanned. Defaults to the source
+            in ``sky`` nearest the scan.
+        sky (SkyModel, optional): Sources to find it in. Defaults to the
+            built-in calibrators.
         feed_angle (Quantity, optional): See :func:`convert_to_stokes`.
         diode (bool, optional): Override whether the diode was on.
         leakage (xr.DataArray, optional): See :func:`convert_to_stokes`.
@@ -246,9 +250,12 @@ def measure_source_stokes(
     Returns:
         xr.Dataset: ``stokes`` (polarisation, frequency) in Jy and its
         ``stokes_error`` (polarisation, frequency), for every band of the
-        first beam, with the source name, ``mjd``, ``parallactic_angle``,
-        ``azimuth``, ``elevation`` and ``feed_angle`` (deg) in the attributes.
+        first beam, with the source name, ``telescope``, ``mjd``,
+        ``parallactic_angle``, ``azimuth``, ``elevation`` and ``feed_angle``
+        (deg) in the attributes.
     """
+    if source is None:
+        source = calibration.find_scanned_source(first, sky)
     bands = []
     for band in first.beams[0].subbands:
         key = (band.beam_label, band.label)
@@ -301,6 +308,7 @@ def measure_source_stokes(
         .sortby("frequency")
         .assign_attrs(
             source=source.name,
+            telescope=first.metadata.telescope or "Parkes",
             mjd=float(first_data["time"].mean()),
             parallactic_angle=parallactic,
             azimuth=float(first_data["AZIMUTH_ANGLE"].mean()),
@@ -356,15 +364,21 @@ def _rm_synthesis_peak(
 ) -> dict[str, float]:
     from rm_lite.tools_1d.rmsynth import run_rmsynth  # noqa: PLC0415 optional
 
-    result = run_rmsynth(
-        frequency_hz,
-        fractional,
-        (error * (1 + 1j)).astype(np.complex128),
-        phi_max_radm2=max_rotation_measure,
-        lam_sq_0_m2=reference_sq,
-        ignore_stokes_i=True,
-    )
-    row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
+    offset_sq = (speed_of_light.to_value(u.m / u.s) / frequency_hz) ** 2 - reference_sq
+    # rm-lite's peak fit sticks at exactly 0 rad/m2, so refit moved off it
+    for shift in (0.0, 20.0):
+        result = run_rmsynth(
+            frequency_hz,
+            fractional * np.exp(2j * shift * offset_sq),
+            (error * (1 + 1j)).astype(np.complex128),
+            phi_max_radm2=max_rotation_measure,
+            lam_sq_0_m2=reference_sq,
+            ignore_stokes_i=True,
+        )
+        row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
+        row["peak_rm_fit"] -= shift
+        if abs(row["peak_rm_fit"]) > 1e-6:
+            break
     return row
 
 
@@ -434,31 +448,41 @@ def fit_rotation_measure(
 
 
 def measure_angle_offsets(
-    measurements: Sequence[tuple[Source, xr.Dataset]],
+    measurements: Sequence[xr.Dataset],
+    sky: SkyModel,
     ionospheric_rotation_measures: Sequence[float] | None = None,
+    **iono_kwargs: Any,
 ) -> pd.DataFrame:
-    """Error in polarisation angle from sources of known polarisation.
+    """Measure the polarisation angle error with sources of known polarisation.
 
     Each source's rotation measure and angle are fitted (:func:`fit_rotation_measure`)
     and compared with its sky model at the model's reference frequency, after
-    taking off the ionospheric rotation. Subtract the median ``offset`` from
-    the feed angle given to :func:`convert_to_stokes`.
+    taking off the ionospheric rotation. Pass the median ``offset`` to
+    :meth:`sdhdf.sdhdf.SDHDF.to_stokes` as ``angle_offset``, or store it in
+    the solutions with :func:`add_polarisation_calibration`.
 
     Args:
-        measurements (Sequence): (source, :func:`measure_source_stokes` result) pairs.
-            Sources need a :class:`~sdhdf.skymodel.PolarisationModel`.
+        measurements (Sequence): :func:`measure_source_stokes` results.
+        sky (SkyModel): Sky model with a
+            :class:`~sdhdf.skymodel.PolarisationModel` for each source.
         ionospheric_rotation_measures (Sequence[float], optional): Ionospheric
-            rotation measure (rad/m2) for each measurement, e.g. from
-            :func:`compute_ionospheric_rotation_measure`. Defaults to none.
+            rotation measure (rad/m2) for each measurement. Defaults to
+            computing them with :func:`compute_ionospheric_rotation_measure`.
+        **iono_kwargs: Passed to spinifex, e.g. ``output_directory``.
 
     Returns:
         pd.DataFrame: One row per measurement, with the measured and model
         ``fraction``, ``angle`` (deg) and ``rotation_measure`` (rad/m2), the
-        measured errors, and the angle ``offset`` (measured - model, deg).
+        measured errors, the ``ionospheric_rotation_measure`` and the angle
+        ``offset`` (measured - model, deg).
     """
-    ionosphere = ionospheric_rotation_measures or [0.0] * len(measurements)
+    if ionospheric_rotation_measures is None:
+        ionospheric_rotation_measures = [
+            _compute_scan_ionosphere(stokes, **iono_kwargs) for stokes in measurements
+        ]
     rows = []
-    for (source, stokes), rm_ion in zip(measurements, ionosphere, strict=True):
+    for stokes, rm_ion in zip(measurements, ionospheric_rotation_measures, strict=True):
+        source = sky.source(stokes.attrs["source"])
         model = source.polarisation
         if model is None:
             msg = f"No polarisation model for {source.name}"
@@ -479,6 +503,7 @@ def measure_angle_offsets(
                 "model_angle": model.angle.to_value(u.deg),
                 "rotation_measure": fit["rotation_measure"] - rm_ion,
                 "rotation_measure_error": fit["rotation_measure_error"],
+                "ionospheric_rotation_measure": rm_ion,
                 "model_rotation_measure": None
                 if model.rotation_measure is None
                 else model.rotation_measure.to_value(u.rad / u.m**2),
@@ -486,3 +511,47 @@ def measure_angle_offsets(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _compute_scan_ionosphere(stokes: xr.Dataset, **iono_kwargs: Any) -> float:
+    """Ionospheric rotation measure at the middle of a :func:`measure_source_stokes` scan."""
+    middle = xr.Dataset(
+        coords={
+            "time": [stokes.attrs["mjd"]],
+            "AZIMUTH_ANGLE": ("time", [stokes.attrs["azimuth"]]),
+            "ELEVATION_ANGLE": ("time", [stokes.attrs["elevation"]]),
+        }
+    )
+    location = EarthLocation.of_site(stokes.attrs["telescope"])
+    return float(
+        compute_ionospheric_rotation_measure(middle, location, **iono_kwargs)[0]
+    )
+
+
+def add_polarisation_calibration(
+    solutions: Mapping[tuple[str, str], xr.Dataset],
+    leakage: xr.DataArray,
+    angle_offset: Quantity,
+) -> dict[tuple[str, str], xr.Dataset]:
+    """Store the leakage and angle offset in each flux solution.
+
+    :meth:`sdhdf.sdhdf.SDHDF.to_stokes` then applies them by default.
+
+    Args:
+        solutions (Mapping): Flux solution for each (beam label, band label).
+        leakage (xr.DataArray): From :func:`measure_leakage`.
+        angle_offset (Quantity): Polarisation angle error, e.g. the median
+            ``offset`` from :func:`measure_angle_offsets`.
+
+    Returns:
+        dict: Copies of the solutions with ``leakage`` (stokes, frequency)
+        and the ``angle_offset`` (deg) attribute.
+    """
+    return {
+        key: solution.assign(
+            leakage=interpolate_to_frequency(leakage, solution["frequency"]).rename(
+                polarisation="stokes"
+            )
+        ).assign_attrs(angle_offset=angle_offset.to_value(u.deg))
+        for key, solution in solutions.items()
+    }

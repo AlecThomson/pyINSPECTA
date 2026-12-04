@@ -349,7 +349,7 @@ class SubBand:
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
         leakage: xr.DataArray | None = None,
-        angle_offset: Quantity = 0 * u.deg,
+        angle_offset: Quantity | None = None,
     ) -> SubBand:
         """Convert flux-calibrated data to IAU Stokes I, Q, U and V.
 
@@ -364,10 +364,12 @@ class SubBand:
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
             leakage (xr.DataArray, optional): Instrumental polarisation from
-                :func:`sdhdf.polarisation.measure_leakage`.
+                :func:`sdhdf.polarisation.measure_leakage`. Defaults to the
+                solution's ``leakage``, if any.
             angle_offset (Quantity, optional): Polarisation angle error to
                 remove, e.g. the median ``offset`` from
-                :func:`sdhdf.polarisation.measure_angle_offsets`. Defaults to 0 deg.
+                :func:`sdhdf.polarisation.measure_angle_offsets`. Defaults to
+                the solution's ``angle_offset``, or 0 deg.
 
         Returns:
             SubBand: The band in Stokes parameters.
@@ -377,6 +379,10 @@ class SubBand:
         )
         if counts is None:
             counts = solution["counts"]
+        if leakage is None and "leakage" in solution:
+            leakage = solution["leakage"].rename(stokes="polarisation")
+        if angle_offset is None:
+            angle_offset = solution.attrs.get("angle_offset", 0.0) * u.deg
         ds = self.astronomy_dataset
         phase = polarisation.measure_xy_phase(counts, ds["frequency"])
         return replace(
@@ -682,7 +688,7 @@ class SDHDF:
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
         leakage: xr.DataArray | None = None,
-        angle_offset: Quantity = 0 * u.deg,
+        angle_offset: Quantity | None = None,
     ) -> SDHDF:
         """Convert every flux-calibrated band to IAU Stokes parameters.
 
@@ -696,10 +702,10 @@ class SDHDF:
             diode (bool, optional): Override whether the diode was on.
             leakage (xr.DataArray, optional): Instrumental polarisation over
                 all bands, from
-                :func:`sdhdf.polarisation.measure_leakage`.
+                :func:`sdhdf.polarisation.measure_leakage`. Defaults to the
+                solutions' ``leakage``, if any.
             angle_offset (Quantity, optional): Polarisation angle error to
-                remove, e.g. the median ``offset`` from
-                :func:`sdhdf.polarisation.measure_angle_offsets`. Defaults to 0 deg.
+                remove. Defaults to the solutions' ``angle_offset``, or 0 deg.
 
         Returns:
             SDHDF: The copy in Stokes parameters.
@@ -719,8 +725,10 @@ class SDHDF:
             {
                 "feed_angle": str(feed_angle.to(u.deg)),
                 "diode": str(diode),
-                "angle_offset": str(angle_offset.to(u.deg)),
-                "leakage": "none"
+                "angle_offset": "from solutions"
+                if angle_offset is None
+                else str(angle_offset.to(u.deg)),
+                "leakage": "from solutions"
                 if leakage is None
                 else str(leakage.attrs.get("source", "given")),
             },
@@ -728,7 +736,7 @@ class SDHDF:
 
     def correct_ionosphere(
         self,
-        location: EarthLocation,
+        location: EarthLocation | None = None,
         iono_model_name: str = "ionex",
         **iono_kwargs: Any,
     ) -> SDHDF:
@@ -738,14 +746,17 @@ class SDHDF:
         of sight (:func:`sdhdf.polarisation.compute_ionospheric_rotation_measure`).
 
         Args:
-            location (EarthLocation): The telescope.
+            location (EarthLocation, optional): The telescope. Defaults to
+                the site of the file's telescope.
             iono_model_name (str, optional): spinifex ionospheric model.
                 Defaults to "ionex".
-            **iono_kwargs: Passed to spinifex.
+            **iono_kwargs: Passed to spinifex, e.g. ``output_directory``.
 
         Returns:
             SDHDF: The corrected copy.
         """
+        if location is None:
+            location = EarthLocation.of_site(self.metadata.telescope or "Parkes")
         rms = {
             beam.label: polarisation.compute_ionospheric_rotation_measure(
                 beam.subbands[0].astronomy_dataset,
