@@ -28,3 +28,6 @@ over 8. The scans are not averaged in time.
 
 `calibrators.toml` holds the most recent ATCA calibrator database model of
 PKS 0407-658, and the SPICE-RACS polarisation of PKS 0043-424.
+
+`ionex/` holds the UQRG IONEX maps for 3 and 4 January 2024 used by spinifex for
+the ionospheric rotation measure.

@@ -51,7 +51,7 @@ ionosphere = ["spinifex >=2.0"]
 # rm-lite uses calendar versions, so pin a release
 polarisation = ["rm-lite ==2026.11.1; python_version >= '3.11'"]
 test = [
-    "sdhdf[polarisation]",
+    "sdhdf[polarisation,ionosphere]",
     "pytest >=6",
     "pytest-cov >=3",
     "nbconvert >=7.2",
