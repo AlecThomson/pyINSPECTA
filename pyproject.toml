@@ -49,7 +49,7 @@ dependencies = [
 # TODO: Require the spinifex release with the GNSS model once it is out
 ionosphere = ["spinifex >=2.0"]
 # rm-lite uses calendar versions, so pin a release
-polarisation = ["rm-lite ==2026.11.1; python_version >= '3.11'"]
+polarisation = ["rm-lite ==2026.12.0; python_version >= '3.11'"]
 test = [
     "sdhdf[polarisation,ionosphere]",
     "pytest >=6",

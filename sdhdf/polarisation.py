@@ -364,21 +364,15 @@ def _rm_synthesis_peak(
 ) -> dict[str, float]:
     from rm_lite.tools_1d.rmsynth import run_rmsynth  # noqa: PLC0415 optional
 
-    offset_sq = (speed_of_light.to_value(u.m / u.s) / frequency_hz) ** 2 - reference_sq
-    # rm-lite's peak fit sticks at exactly 0 rad/m2, so refit moved off it
-    for shift in (0.0, 20.0):
-        result = run_rmsynth(
-            frequency_hz,
-            fractional * np.exp(2j * shift * offset_sq),
-            (error * (1 + 1j)).astype(np.complex128),
-            phi_max_radm2=max_rotation_measure,
-            lam_sq_0_m2=reference_sq,
-            ignore_stokes_i=True,
-        )
-        row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
-        row["peak_rm_fit"] -= shift
-        if abs(row["peak_rm_fit"]) > 1e-6:
-            break
+    result = run_rmsynth(
+        frequency_hz,
+        fractional,
+        (error * (1 + 1j)).astype(np.complex128),
+        phi_max_radm2=max_rotation_measure,
+        lam_sq_0_m2=reference_sq,
+        ignore_stokes_i=True,
+    )
+    row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
     return row
 
 
