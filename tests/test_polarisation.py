@@ -165,7 +165,7 @@ def fake_spinifex(monkeypatch):
         return SimpleNamespace(rm=np.full(n, -2.0), rm_error=np.full(n, 0.1))
 
     get_rm = ModuleType("spinifex.get_rm")
-    get_rm.get_rm_from_altaz = fake_get_rm_from_altaz
+    get_rm.__dict__["get_rm_from_altaz"] = fake_get_rm_from_altaz
     monkeypatch.setitem(sys.modules, "spinifex", ModuleType("spinifex"))
     monkeypatch.setitem(sys.modules, "spinifex.get_rm", get_rm)
     return calls

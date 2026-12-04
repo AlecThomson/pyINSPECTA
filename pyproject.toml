@@ -37,7 +37,6 @@ dependencies = [
     "numpy >=1.21",
     "astropy >=5",
     "h5py >=3.7",
-    "h5netcdf >=1.3",
     "pandas >=1.4",
     "xarray >=2022",
     "matplotlib >=3.5",
@@ -62,6 +61,7 @@ test = [
 dev = [
     "sdhdf[test]",
     "ruff >= 0.9.9",
+    "ty",
     "pre-commit",
     "sphinx >=4.2",
     "sphinx_mdinclude >=0.5",
@@ -90,6 +90,10 @@ Homepage = "https://github.com/AlecThomson/pyINSPECTA"
 Documentation = "https://pyinspecta.readthedocs.io"
 "Bug Tracker" = "https://github.com/AlecThomson/pyINSPECTA/issues"
 "SDHDF definition" = "https://doi.org/10.25919/q1hf-8p06"
+
+[tool.ty.analysis]
+# Only needed before Python 3.11
+allowed-unresolved-imports = ["tomli"]
 
 [tool.mypy]
 files = ["sdhdf", "tests"]

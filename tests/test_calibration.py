@@ -250,7 +250,7 @@ def test_diode_off_despite_calibrator_data():
 
 def test_assume_is_required():
     with pytest.raises(TypeError):
-        calibration.measure_noise_diode_flux(  # type: ignore[call-arg]
+        calibration.measure_noise_diode_flux(  # type: ignore[call-arg] # ty: ignore[missing-argument]
             make_scan((1.0, 0.0)), make_scan((0.0, 1.0)), make_cold_sky(), SOURCE
         )
     with pytest.raises(ValueError, match="assume"):
@@ -521,7 +521,10 @@ def test_find_cross_scans():
         _observation("dec2", 61061.05, 100.0, direction=(0.0, 1.0)),
     ]
     pairs = calibration.find_cross_scans(arms, SOURCE.position)
-    names = [(a.filename.name, b.filename.name) for a, b in pairs]
+    names = [
+        (str(a.filename).split("/")[-1], str(b.filename).split("/")[-1])
+        for a, b in pairs
+    ]
     assert names == [("ra1", "dec1"), ("ra3", "dec2")]
 
 

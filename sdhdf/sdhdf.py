@@ -382,7 +382,7 @@ class SubBand:
         return replace(
             self,
             astronomy_dataset=polarisation.convert_to_stokes(
-                ds, phase, feed_angle - angle_offset, leakage
+                ds, phase, Quantity(feed_angle - angle_offset), leakage
             ),
         )
 
@@ -942,8 +942,10 @@ class SDHDF:
         Returns:
             SDHDF: Averaged copy.
         """
-        width: int | Quantity = bins
-        if isinstance(bins, float):
+        width: int | Quantity
+        if isinstance(bins, int):
+            width = bins
+        else:
             unit = "s"
             if axis == "frequency" and self.subbands:
                 frequency = self.subbands[0].astronomy_dataset["frequency"]

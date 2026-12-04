@@ -20,7 +20,7 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import xarray as xr
-from astropy.constants import c as speed_of_light
+from astropy.constants import c as speed_of_light  # ty: ignore[missing-module-member]
 from astropy.coordinates import AltAz, EarthLocation
 from astropy.time import Time
 from astropy.units import Quantity
@@ -359,7 +359,7 @@ def _rm_synthesis_peak(
     result = run_rmsynth(
         frequency_hz,
         fractional,
-        error * (1 + 1j),
+        (error * (1 + 1j)).astype(np.complex128),
         phi_max_radm2=max_rotation_measure,
         lam_sq_0_m2=reference_sq,
         ignore_stokes_i=True,

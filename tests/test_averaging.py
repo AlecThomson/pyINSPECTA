@@ -109,6 +109,7 @@ def test_sdhdf_average_lazy_and_records_history():
         "frequency": 64,
         "bin": 1,
     }
+    assert sb.calibrator_dataset is not None
     assert sb.calibrator_dataset.sizes["time"] == 1
     assert sdhdf.history["PROCESS"].iloc[-1] == "sdhdf.average"
 

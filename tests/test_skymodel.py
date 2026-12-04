@@ -110,7 +110,9 @@ def test_with_sources_replaces():
 def test_nearest():
     model = SkyModel.builtin()
     near = SkyCoord("19:39:30", "-63:40:00", unit=(u.hourangle, u.deg))
-    assert model.nearest(near, 10 * u.arcmin).name == "PKS 1934-638"
+    nearest = model.nearest(near, 10 * u.arcmin)
+    assert nearest is not None
+    assert nearest.name == "PKS 1934-638"
     assert model.nearest(near, 1 * u.arcmin) is None
 
 
@@ -134,6 +136,7 @@ def test_beam_polarisation():
     # a (best duplicate) and b at 30 deg; c too faint in polarisation; d outside the beam
     assert pol.angle.to_value(u.deg) == pytest.approx(30)
     assert pol.fraction == pytest.approx((1.0 + 0.5) / 8.0)
+    assert pol.rotation_measure is not None
     assert pol.rotation_measure.to_value(u.rad / u.m**2) == pytest.approx(0)
 
 
@@ -147,11 +150,7 @@ def test_beam_polarisation_rotates_to_reference():
 
 
 class _Response(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self.close()
+    """A fake HTTP response."""
 
 
 def test_fetch_atca_source(monkeypatch):

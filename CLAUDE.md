@@ -4,7 +4,7 @@
 - No module-level constants unless they are shared across modules (those go in `sdhdf/constants.py`). Keep variables local to where they are used. Format details (names across SDHDF versions, renames) live in `sdhdf/data/definition.toml`.
 - Private (`_`) functions are for small helpers only.
 - The data objects (`SDHDF`, `Beam`, `SubBand`, `MetaData`) are dataclasses with methods. Read files with `from_file` classmethods. Processing methods return new objects and leave the original unchanged. Algorithms are plain functions on xarray objects. No `ThingDoer.do_thing()` classes.
-- Typing: `mypy --strict` for `sdhdf/`; tests are typed but not strict.
+- Typing: `mypy --strict` for `sdhdf/`; tests are typed but not strict. `ty check sdhdf tests` must also pass.
 - Function names describe what the function does.
 - Units:
   - SDHDF does not fix units. Values read from a file keep the file's unit in a `units` attribute and are never converted on read.

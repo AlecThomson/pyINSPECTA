@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -1110,36 +1110,3 @@ def measure_system_power(
     ).abs().gt(threshold)
     table["gain_state"] = table.groupby(["beam", "band"])["gain_step"].cumsum()
     return table.reset_index(drop=True)
-
-
-def write_solutions(
-    solutions: Mapping[tuple[str, str], xr.Dataset], path: str | Path
-) -> None:
-    """Write calibration solutions to one netCDF file.
-
-    Args:
-        solutions (Mapping): Solution for each (beam label, band label),
-            including any polarisation calibration.
-        path (str | Path): Output file.
-    """
-    tree = xr.DataTree.from_dict(
-        {f"{beam}/{band}": solution for (beam, band), solution in solutions.items()}
-    )
-    tree.to_netcdf(path, engine="h5netcdf")
-
-
-def read_solutions(path: str | Path) -> dict[tuple[str, str], xr.Dataset]:
-    """Read calibration solutions written by :func:`write_solutions`.
-
-    Args:
-        path (str | Path): The file.
-
-    Returns:
-        dict: Solutions keyed by (beam label, band label).
-    """
-    with xr.open_datatree(path, engine="h5netcdf") as tree:
-        return {
-            (str(node.parent.name), str(node.name)): node.to_dataset().load()
-            for node in tree.leaves
-            if node.parent is not None
-        }

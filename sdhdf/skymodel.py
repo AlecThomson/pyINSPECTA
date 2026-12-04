@@ -22,7 +22,7 @@ from typing import Any
 import astropy.units as u
 import numpy as np
 import pandas as pd
-from astropy.constants import c as speed_of_light
+from astropy.constants import c as speed_of_light  # ty: ignore[missing-module-member]
 from astropy.coordinates import SkyCoord
 from astropy.units import Quantity
 
