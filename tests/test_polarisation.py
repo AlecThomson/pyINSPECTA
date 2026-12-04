@@ -266,16 +266,34 @@ def _polarised(rm, angle_deg, fraction, reference_mhz, frequency, offset_deg=0.0
 
 
 def test_fit_rotation_measure():
+    pytest.importorskip("rm_lite")
     frequency = np.linspace(704.0, 4032.0, 800)
     q, uu = _polarised(-35.0, 20.0, 0.05, 1400.0, frequency)
     stokes = _source_stokes(q, uu, np.zeros_like(q), 0.0, frequency)
-    rm, angle, fraction = fit_rotation_measure(stokes, 1400 * u.MHz)
-    assert rm.to_value(u.rad / u.m**2) == pytest.approx(-35.0, abs=0.01)
-    assert angle.to_value(u.deg) == pytest.approx(20.0, abs=0.1)
-    assert fraction == pytest.approx(0.05, rel=1e-3)
+    # RFI in a few channels
+    q[100:105] = 0.8
+    fit = fit_rotation_measure(
+        stokes.assign(
+            stokes=stokes["stokes"].copy(
+                data=np.stack([np.ones_like(q), q, uu, np.zeros_like(q)])
+            )
+        ),
+        1400 * u.MHz,
+    )
+    assert fit["rotation_measure"] == pytest.approx(-35.0, abs=0.05)
+    assert fit["angle"] == pytest.approx(20.0, abs=0.2)
+    assert fit["fraction"] == pytest.approx(0.05, rel=1e-2)
+
+
+def test_fit_rotation_measure_needs_rm_lite(monkeypatch):
+    monkeypatch.setitem(sys.modules, "rm_lite", None)
+    stokes = _source_stokes(np.zeros(3), np.zeros(3), np.zeros(3), 0.0)
+    with pytest.raises(ImportError, match="sdhdf\\[polarisation\\]"):
+        fit_rotation_measure(stokes, 1400 * u.MHz)
 
 
 def test_angle_offsets():
+    pytest.importorskip("rm_lite")
     # Two sources with known polarisation, measured with a 4 deg angle error
     # and a -2 rad/m2 ionosphere
     frequency = np.linspace(704.0, 4032.0, 800)
@@ -297,8 +315,8 @@ def test_angle_offsets():
         )
         measurements.append((source, stokes))
     table = angle_offsets(measurements, [-2.0, -2.0])
-    np.testing.assert_allclose(table["offset"], 4.0, atol=0.1)
-    np.testing.assert_allclose(table["rotation_measure"], [10.0, -50.0], atol=0.01)
+    np.testing.assert_allclose(table["offset"], 4.0, atol=0.2)
+    np.testing.assert_allclose(table["rotation_measure"], [10.0, -50.0], atol=0.05)
     no_model = Source("c", SkyCoord(0, 0, unit="deg"))
     with pytest.raises(ValueError, match="No polarisation model"):
         angle_offsets([(no_model, measurements[0][1])])

@@ -345,48 +345,90 @@ def instrumental_polarisation(stokes: xr.Dataset) -> xr.DataArray:
     )
 
 
+def _rm_synthesis_peak(
+    frequency_hz: NDArray[np.float64],
+    fractional: NDArray[np.complex128],
+    error: NDArray[np.float64],
+    reference_sq: float,
+    max_rotation_measure: float,
+) -> dict[str, float]:
+    from rm_lite.tools_1d.rmsynth import run_rmsynth  # noqa: PLC0415 optional
+
+    result = run_rmsynth(
+        frequency_hz,
+        fractional,
+        error * (1 + 1j),
+        phi_max_radm2=max_rotation_measure,
+        lam_sq_0_m2=reference_sq,
+        ignore_stokes_i=True,
+    )
+    row: dict[str, float] = result.fdf_parameters.to_dicts()[0]
+    return row
+
+
 def fit_rotation_measure(
     stokes: xr.Dataset,
     reference_frequency: Quantity,
     max_rotation_measure: float = 1000.0,
-) -> tuple[Quantity, Quantity, float]:
-    """Rotation measure and angle of a source, by RM synthesis at the peak.
+    clip: float = 5.0,
+) -> dict[str, float]:
+    """Rotation measure and angle of a source from the peak of its Faraday spectrum.
+
+    Runs RM synthesis with rm-lite (``pip install sdhdf[polarisation]``) on the
+    fractional polarisation, drops channels more than ``clip`` times the
+    median absolute residual from the peak (e.g. RFI) and runs it again.
 
     Args:
         stokes (xr.Dataset): Result of :func:`source_stokes`.
         reference_frequency (Quantity): Frequency to give the angle at.
         max_rotation_measure (float, optional): Largest rotation measure
             searched, in rad/m2. Defaults to 1000.
+        clip (float, optional): Outlier threshold. Defaults to 5.
 
     Returns:
-        tuple: Rotation measure, polarisation angle at
-        ``reference_frequency`` (east of north) and the mean fractional linear
-        polarisation.
+        dict: ``rotation_measure`` and its error (rad/m2), ``angle`` at
+        ``reference_frequency`` east of north and its error (deg), and the
+        linearly polarised ``fraction`` at the peak.
     """
+    try:
+        import rm_lite  # noqa: F401, PLC0415 optional
+    except ImportError as missing:
+        msg = "Install rm-lite for RM synthesis: pip install sdhdf[polarisation]"
+        raise ImportError(msg) from missing
     data = stokes["stokes"]
     frequency = data["frequency"].to_numpy() * u.MHz
     wavelength_sq = (speed_of_light / frequency).to_value(u.m) ** 2
-    reference_sq = (speed_of_light / reference_frequency).to_value(u.m) ** 2
-    linear = (data.sel(polarisation="Q") + 1j * data.sel(polarisation="U")).to_numpy()
+    reference_sq = float((speed_of_light / reference_frequency).to_value(u.m) ** 2)
     total = data.sel(polarisation="I").to_numpy()
-    error = stokes["stokes_error"].sel(polarisation="Q").to_numpy()
-    good = np.isfinite(linear) & np.isfinite(total) & (error > 0)
-    weight = np.where(good, 1 / np.where(good, error, 1) ** 2, 0.0)
-    linear, total, weight = linear[good], total[good], weight[good]
-    offset_sq = wavelength_sq[good] - reference_sq
-
-    def spectrum(trial: NDArray[np.float64]) -> NDArray[np.complex128]:
-        rotation = np.exp(-2j * np.outer(trial, offset_sq))
-        return np.asarray((rotation * weight * linear).sum(axis=1) / weight.sum())
-
-    coarse = np.arange(-max_rotation_measure, max_rotation_measure + 0.5, 0.5)
-    best = coarse[np.argmax(np.abs(spectrum(coarse)))]
-    fine = np.arange(best - 0.5, best + 0.5, 0.005)
-    peak = spectrum(fine)
-    index = int(np.argmax(np.abs(peak)))
-    fraction = float(np.abs(peak[index]) / np.average(total, weights=weight))
-    angle = 0.5 * np.angle(peak[index]) * u.rad
-    return fine[index] * u.rad / u.m**2, angle.to(u.deg), fraction
+    fractional = (
+        data.sel(polarisation="Q") + 1j * data.sel(polarisation="U")
+    ).to_numpy() / total
+    error = stokes["stokes_error"].sel(polarisation="Q").to_numpy() / total
+    good = np.isfinite(fractional) & (error > 0) & (total > 0)
+    frequency_hz = frequency.to_value(u.Hz)[good]
+    fractional, error = fractional[good], error[good]
+    peak = _rm_synthesis_peak(
+        frequency_hz, fractional, error, reference_sq, max_rotation_measure
+    )
+    model = (peak["peak_q_fit"] + 1j * peak["peak_u_fit"]) * np.exp(
+        2j * peak["peak_rm_fit"] * (wavelength_sq[good] - reference_sq)
+    )
+    residual = np.abs(fractional - model)
+    keep = residual < clip * np.median(residual)
+    peak = _rm_synthesis_peak(
+        frequency_hz[keep],
+        fractional[keep],
+        error[keep],
+        reference_sq,
+        max_rotation_measure,
+    )
+    return {
+        "rotation_measure": peak["peak_rm_fit"],
+        "rotation_measure_error": peak["peak_rm_fit_error"],
+        "angle": peak["peak_pa_fit_deg"],
+        "angle_error": peak["peak_pa_fit_deg_error"],
+        "fraction": peak["peak_pi_fit"],
+    }
 
 
 def angle_offsets(
@@ -409,8 +451,8 @@ def angle_offsets(
 
     Returns:
         pd.DataFrame: One row per measurement, with the measured and model
-        ``fraction``, ``angle`` (deg) and ``rotation_measure`` (rad/m2), and
-        the angle ``offset`` (measured - model, deg).
+        ``fraction``, ``angle`` (deg) and ``rotation_measure`` (rad/m2), the
+        measured errors, and the angle ``offset`` (measured - model, deg).
     """
     ionosphere = ionospheric_rotation_measures or [0.0] * len(measurements)
     rows = []
@@ -419,20 +461,22 @@ def angle_offsets(
         if model is None:
             msg = f"No polarisation model for {source.name}"
             raise ValueError(msg)
-        rm, angle, fraction = fit_rotation_measure(stokes, model.reference_frequency)
+        fit = fit_rotation_measure(stokes, model.reference_frequency)
         reference_sq = (speed_of_light / model.reference_frequency).to_value(u.m) ** 2
-        intrinsic = angle.to_value(u.deg) - np.degrees(rm_ion * reference_sq)
+        intrinsic = fit["angle"] - np.degrees(rm_ion * reference_sq)
         offset = (intrinsic - model.angle.to_value(u.deg) + 90) % 180 - 90
         rows.append(
             {
                 "source": source.name,
                 "mjd": stokes.attrs["mjd"],
                 "parallactic_angle": stokes.attrs["parallactic_angle"],
-                "fraction": fraction,
+                "fraction": fit["fraction"],
                 "model_fraction": model.fraction,
                 "angle": intrinsic,
+                "angle_error": fit["angle_error"],
                 "model_angle": model.angle.to_value(u.deg),
-                "rotation_measure": rm.to_value(u.rad / u.m**2) - rm_ion,
+                "rotation_measure": fit["rotation_measure"] - rm_ion,
+                "rotation_measure_error": fit["rotation_measure_error"],
                 "model_rotation_measure": None
                 if model.rotation_measure is None
                 else model.rotation_measure.to_value(u.rad / u.m**2),
