@@ -88,6 +88,54 @@ def test_time_average_metadata(band):
     assert out["UTC"].to_numpy()[0] in band["UTC"].to_numpy()
 
 
+@pytest.mark.parametrize(
+    ("name", "values", "expected"),
+    [
+        # Either side of transit north of the zenith
+        ("PARALLACTIC_ANGLE", [179.0, -179.0], 180.0),
+        ("PARALLACTIC_ANGLE", [10.0, 20.0], 15.0),
+        ("AZIMUTH_ANGLE", [359.0, 1.0], 0.0),
+        ("AZIMUTH_ANGLE", [350.0, 352.0], 351.0),
+    ],
+)
+def test_time_average_wrapping_angles(band, name, values, expected):
+    band = band.assign_coords({name: ("time", values)})
+    out = averaging.average(band, time=2)
+    mean = float(out[name][0])
+    assert abs((mean - expected + 180) % 360 - 180) < 1e-9
+    # The input convention is kept
+    if min(values) >= 0:
+        assert 0 <= mean < 360
+    else:
+        assert -180 <= mean <= 180
+
+
+def test_warns_on_rotation_within_block(band, caplog):
+    polarisations = band["polarisation"].to_numpy()
+    if "CR" not in polarisations:
+        band = band.assign_coords(
+            polarisation=["AA", "BB", "CR", "CI"][: band.sizes["polarisation"]]
+        )
+    band = band.assign_coords(PARALLACTIC_ANGLE=("time", [0.0, 20.0]))
+    averaging.average(band, time=2)
+    assert "parallactic angle strays up to 10.0 deg" in caplog.text
+    caplog.clear()
+    averaging.average(
+        band.assign_coords(PARALLACTIC_ANGLE=("time", [0.0, 2.0])), time=2
+    )
+    assert "parallactic angle" not in caplog.text
+
+
+def test_mean_angle_axis_and_units():
+    angles = np.array([[179.0, -179.0], [0.0, 2.0]]) * u.deg
+    mean = averaging.mean_angle(angles, axis=1)
+    np.testing.assert_allclose(np.abs(mean.to_value(u.deg)), [180.0, 1.0], atol=1e-9)
+    np.testing.assert_allclose(
+        averaging.mean_angle(angles.to(u.rad), axis=1).to_value(u.deg),
+        mean.to_value(u.deg),
+    )
+
+
 def test_median(band):
     out = averaging.average(band, frequency=4, method="median")
     assert out.sizes["frequency"] == band.sizes["frequency"] // 4

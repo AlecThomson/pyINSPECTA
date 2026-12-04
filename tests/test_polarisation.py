@@ -343,7 +343,7 @@ def test_angle_offsets(fake_spinifex, monkeypatch):
         measure_angle_offsets(measurements[:1], no_model, [0.0])
 
 
-def _arm(direction, seed, cross):
+def _arm(direction, seed, cross, parallactic_angle=30.0, azimuth=10.0):
     """A synthetic cross-scan arm with ``cross`` of the beam in CR."""
     scan = make_scan(direction, seed=seed)
     beam = (scan["data"].sel(polarisation="AA") - 1000) / 100
@@ -351,8 +351,8 @@ def _arm(direction, seed, cross):
     data.loc[{"polarisation": "CR"}] = cross * beam * np.sqrt(100 * 80)
     n = scan.sizes["time"]
     return scan.assign(data=data).assign_coords(
-        PARALLACTIC_ANGLE=("time", np.full(n, 30.0)),
-        AZIMUTH_ANGLE=("time", np.full(n, 10.0)),
+        PARALLACTIC_ANGLE=("time", np.resize(parallactic_angle, n).astype(float)),
+        AZIMUTH_ANGLE=("time", np.resize(azimuth, n).astype(float)),
     )
 
 
@@ -412,3 +412,37 @@ def test_fit_small_rotation_measure(rotation_measure):
     fit = fit_rotation_measure(stokes, 943.5 * u.MHz)
     assert fit["rotation_measure"] == pytest.approx(rotation_measure, abs=0.02)
     assert fit["angle"] == pytest.approx(30.0, abs=0.2)
+
+
+def test_source_stokes_angles_across_the_wrap():
+    """A source transiting north of the zenith, where PA and AZ wrap."""
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    solution = measure_noise_diode_flux(
+        make_scan((1.0, 0.0)),
+        make_scan((0.0, 1.0), seed=2),
+        make_cold_sky(diode_jy=1.4),
+        SOURCE,
+        assume="gain",
+    )
+    solutions = {("beam_0", "band_0"): solution}
+
+    def stokes(parallactic_angle, azimuth):
+        arms = []
+        for direction, seed in (((1.0, 0.0), 1), ((0.0, 1.0), 2)):
+            arm = _arm(direction, seed, 0.01, parallactic_angle, azimuth)
+            band = SubBand("band_0", "beam_0", arm)
+            arms.append(SDHDF(metadata, [Beam("beam_0", [band])]))
+        first, second = arms
+        return measure_source_stokes(first, second, solutions, SOURCE)
+
+    # A quarter of each arm before the wrap: a plain mean would be about -90
+    wrapped = stokes([179.5, -179.5, -179.5, -179.5], [359.5, 0.5, 0.5, 0.5])
+    straight = stokes(180.0, 0.25)
+    pa = wrapped.attrs["parallactic_angle"]
+    assert abs((pa - 180.0 + 180) % 360 - 180) < 1.0
+    assert wrapped.attrs["azimuth"] == pytest.approx(0.25, abs=0.01)
+    np.testing.assert_allclose(
+        wrapped["stokes"],
+        straight["stokes"],
+        atol=1e-3 * float(abs(straight["stokes"]).max()),
+    )

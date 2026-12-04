@@ -38,6 +38,7 @@ class Definition:
     polarisation_types: dict[str, tuple[str, ...]]
     default_polarisation_types: dict[int, str]
     telescope_aliases: dict[str, str]
+    unit_spellings: dict[str, str]
 
     def renames_for(self, table: str) -> dict[str, str]:
         """Legacy -> 4.0 column renames for a table kind."""
@@ -77,4 +78,5 @@ def definition() -> Definition:
             int(k): v for k, v in data["default_polarisation_types"].items()
         },
         telescope_aliases=data["telescope_aliases"],
+        unit_spellings=data["unit_spellings"],
     )

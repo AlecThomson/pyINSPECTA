@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import astropy.units as u
 import h5py
 import numpy as np
 
@@ -98,6 +99,21 @@ def decode_attr(value: Any) -> Any:
     if isinstance(value, np.void) and value.dtype.names:
         return _decode_compound(np.asarray(value))
     return clean(value)
+
+
+def parse_unit(text: str | None, default: str) -> u.UnitBase:
+    """Astropy unit of a unit string recorded in a file.
+
+    Args:
+        text (str, optional): The recorded unit, e.g. ``"degrees"``.
+        default (str): Unit to use when nothing is recorded.
+
+    Returns:
+        u.UnitBase: The unit.
+    """
+    if text is None or is_placeholder(text):
+        text = default
+    return u.Unit(definition().unit_spellings.get(text.strip(), text.strip()))
 
 
 def attr_unit(value: Any) -> str | None:

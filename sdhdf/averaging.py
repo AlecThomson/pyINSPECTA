@@ -16,6 +16,8 @@ import numpy as np
 import xarray as xr
 from astropy.units import Quantity
 
+from sdhdf.attributes import parse_unit
+from sdhdf.constants import WRAPPING_ANGLES
 from sdhdf.logger import logger
 
 if TYPE_CHECKING:
@@ -46,11 +48,42 @@ def samples_per_width(ds: xr.Dataset, dim: str, width: Quantity) -> int:
     return n_samples
 
 
+def mean_angle(angles: Quantity, axis: int | None = None) -> Quantity:
+    """Circular mean of angles.
+
+    The result keeps the convention of the input: in [0, 360) degrees when
+    every angle is non-negative, otherwise in (-180, 180].
+
+    Args:
+        angles (Quantity): Angles.
+        axis (int, optional): Axis to average over. Defaults to all of them.
+
+    Returns:
+        Quantity: The mean angle, in the unit of ``angles``.
+    """
+    radians = np.asarray(angles.to_value(u.rad), dtype=float)
+    mean = np.angle(np.mean(np.exp(1j * radians), axis=axis))
+    if np.all(radians[np.isfinite(radians)] >= 0):
+        mean = np.mod(mean, 2 * np.pi)
+        # mod of a tiny negative number rounds to exactly a full turn
+        mean = np.where(mean >= 2 * np.pi, 0.0, mean)
+    return (mean * u.rad).to(angles.unit)
+
+
 def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
     """Average one coordinate along ``dim``."""
     coord = xr.DataArray(coord.variable, name=coord.name)  # without other coords
     if coord.name == "INTEGRATION_TIME" and dim == "time":  # summed, not averaged
         return coord.coarsen({dim: n}, boundary="trim").sum()
+    if coord.name in WRAPPING_ANGLES:
+        blocks = coord.coarsen({dim: n}, boundary="trim").construct(
+            {dim: (dim, "sample")}
+        )
+        unit = parse_unit(coord.attrs.get("units"), "deg")
+        mean = mean_angle(
+            blocks.to_numpy() * unit, axis=blocks.get_axis_num("sample")
+        ).to_value(unit)
+        return xr.DataArray(mean.astype(coord.dtype), dims=coord.dims, name=coord.name)
     if np.issubdtype(coord.dtype, np.number) and not np.issubdtype(
         coord.dtype, np.integer
     ):
@@ -145,6 +178,38 @@ def average_dimension(ds: xr.Dataset, dim: str, n: int, method: str) -> xr.Datas
     return average_coordinates(ds, out, dim, n)
 
 
+def warn_rotation_within_blocks(
+    ds: xr.Dataset, n: int, limit: Quantity = 5 * u.deg
+) -> None:
+    """Warn when the parallactic angle strays more than ``limit`` within a block.
+
+    Cross products in the feed frame rotate with the parallactic angle, so
+    averaging them over a large change depolarises the sky signal.
+    """
+    if n <= 1 or "PARALLACTIC_ANGLE" not in ds.coords:
+        return
+    if "polarisation" not in ds.coords or "CR" not in ds["polarisation"].to_numpy():
+        return
+    angle = ds["PARALLACTIC_ANGLE"].to_numpy().astype(float) * parse_unit(
+        ds["PARALLACTIC_ANGLE"].attrs.get("units"), "deg"
+    )
+    n_blocks = angle.size // n
+    if n_blocks == 0:
+        return
+    blocks = angle[: n_blocks * n].reshape(n_blocks, n)
+    mean = mean_angle(blocks, axis=1)
+    deviation = np.abs(
+        (blocks - mean[:, None] + 180 * u.deg) % (360 * u.deg) - 180 * u.deg
+    )
+    spread = float(np.nanmax(deviation).to_value(u.deg))
+    if spread > limit.to_value(u.deg):
+        logger.warning(
+            f"The parallactic angle strays up to {spread:.1f} deg from its mean "
+            "within an averaging block, which depolarises AA, BB, CR and CI. "
+            "Convert to Stokes (to_stokes) before averaging in time."
+        )
+
+
 def average(
     ds: xr.Dataset,
     time: int | Quantity | None = None,
@@ -190,5 +255,7 @@ def average(
             logger.warning(
                 "Dropping time-dependent frequencies when averaging channels."
             )
+        if dim == "time":
+            warn_rotation_within_blocks(ds, n)
         ds = average_dimension(ds, dim, n, method)
     return ds

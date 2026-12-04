@@ -221,3 +221,13 @@ RRLLRLLR = ["RR", "LL", "RL", "LR"]
 [telescope_aliases]
 murriyang = "parkes"
 pks = "parkes"
+
+# Unit strings written by SDHDF tools that astropy does not parse, and their
+# astropy equivalents
+[unit_spellings]
+degrees = "deg"
+"degrees/min" = "deg/min"
+"arc-sec" = "arcsec"
+seconds = "s"
+days = "d"
+hours = "h"

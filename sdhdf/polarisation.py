@@ -27,6 +27,7 @@ from astropy.units import Quantity
 from numpy.typing import NDArray
 
 from sdhdf import calibration
+from sdhdf.averaging import mean_angle
 from sdhdf.calibration import interpolate_to_frequency
 
 if TYPE_CHECKING:
@@ -273,9 +274,10 @@ def measure_source_stokes(
             solutions[key]["counts"] if counts is None else counts, peak["frequency"]
         )
         datasets = [arm.astronomy_dataset for arm in calibrated]
-        parallactic = float(
-            np.mean([float(ds["PARALLACTIC_ANGLE"].mean()) for ds in datasets])
+        arm_angles = u.Quantity(
+            [mean_angle(ds["PARALLACTIC_ANGLE"].to_numpy() * u.deg) for ds in datasets]
         )
+        parallactic = float(mean_angle(arm_angles).to_value(u.deg))
         peaks = xr.Dataset(
             {
                 name: peak[name]
@@ -311,7 +313,11 @@ def measure_source_stokes(
             telescope=first.metadata.telescope or "Parkes",
             mjd=float(first_data["time"].mean()),
             parallactic_angle=parallactic,
-            azimuth=float(first_data["AZIMUTH_ANGLE"].mean()),
+            azimuth=float(
+                mean_angle(first_data["AZIMUTH_ANGLE"].to_numpy() * u.deg).to_value(
+                    u.deg
+                )
+            ),
             elevation=float(first_data["ELEVATION_ANGLE"].mean()),
             feed_angle=feed_angle.to_value(u.deg),
         )
