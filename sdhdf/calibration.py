@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import astropy.units as u
 import numpy as np
@@ -194,15 +194,17 @@ def fit_cross_scan(
     baseline = params[..., 1] + params[..., 2] * centre
 
     dims = ("polarisation", "frequency")
+    data_units = ds["data"].attrs.get("units")
+    units = {"units": data_units} if data_units is not None else {}
     return xr.Dataset(
         {
-            "amplitude": (dims, amplitude, {"units": ds["data"].attrs.get("units")}),
+            "amplitude": (dims, amplitude, units),
             "amplitude_error": (
                 dims,
                 amplitude_error,
-                {"units": ds["data"].attrs.get("units")},
+                units,
             ),
-            "baseline": (dims, baseline, {"units": ds["data"].attrs.get("units")}),
+            "baseline": (dims, baseline, units),
             "centre": ("frequency", centre, {"units": "arcmin"}),
             "fwhm": ("frequency", fwhm, {"units": "arcmin"}),
         },
@@ -493,6 +495,90 @@ def add_noise_diode(solution: xr.Dataset, cold_sky: xr.Dataset) -> xr.Dataset:
     return solution.assign(
         noise_diode=noise_diode.assign_attrs(units="Jy"), counts=counts
     )
+
+
+def find_cross_scans(
+    observations: Sequence[SDHDF],
+    position: SkyCoord,
+    radius: Quantity = 10 * u.arcmin,
+    max_length: Quantity = 5 * u.deg,
+) -> list[tuple[SDHDF, SDHDF]]:
+    """Pairs of cross-scan arms through ``position``, in time order.
+
+    An arm is a scan shorter than ``max_length`` passing within ``radius`` of
+    the source. Consecutive arms in clearly different directions are paired.
+
+    Args:
+        observations (Sequence[SDHDF]): Observations to search.
+        position (SkyCoord): Source position.
+        radius (Quantity, optional): Largest miss distance. Defaults to 10
+            arcmin.
+        max_length (Quantity, optional): Longest arm. Defaults to 5 deg.
+
+    Returns:
+        list[tuple[SDHDF, SDHDF]]: The arms of each cross scan.
+    """
+    arms = []
+    for obs in sorted(
+        observations,
+        key=lambda o: float(o.subbands[0].astronomy_dataset["time"].min()),
+    ):
+        ds = obs.subbands[0].astronomy_dataset
+        pointing = _pointing(ds)
+        length = pointing[0].separation(pointing[-1])
+        if (
+            length < max_length
+            and length > 2 * radius
+            and pointing.separation(position).min() < radius
+        ):
+            arms.append((obs, scan_offsets(ds, position)[2]))
+    pairs = []
+    index = 0
+    while index < len(arms) - 1:
+        (first, direction), (second, other) = arms[index], arms[index + 1]
+        if abs(float(direction @ other)) < 0.5:
+            pairs.append((first, second))
+            index += 2
+        else:
+            index += 1
+    return pairs
+
+
+def scan_flux_scales(
+    first_scan: SDHDF,
+    second_scan: SDHDF,
+    source: Source,
+    cold_sky: SDHDF | None = None,
+    **kwargs: Any,
+) -> dict[tuple[str, str], xr.Dataset]:
+    """:func:`scan_flux_scale` for every band of a cross scan.
+
+    Args:
+        first_scan (SDHDF): One arm.
+        second_scan (SDHDF): The other arm.
+        source (Source): The flux calibrator.
+        cold_sky (SDHDF, optional): A pointing with the diode on, with the
+            same gain, to express the diode in Jy (:func:`add_noise_diode`).
+        **kwargs: Passed to :func:`scan_flux_scale`.
+
+    Returns:
+        dict: Solutions keyed by (beam label, band label).
+    """
+    solutions = {}
+    for first in first_scan.subbands:
+        key = (first.beam_label, first.label)
+        second = second_scan[first.beam_label][first.label]
+        solution = scan_flux_scale(
+            first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
+        )
+        if cold_sky is not None:
+            calibrator = cold_sky[first.beam_label][first.label].calibrator_dataset
+            if calibrator is None:
+                msg = f"No calibrator data in the cold-sky pointing for {key}"
+                raise ValueError(msg)
+            solution = add_noise_diode(solution, calibrator)
+        solutions[key] = solution
+    return solutions
 
 
 def _diode_off_level(calibrator: xr.Dataset) -> xr.DataArray:

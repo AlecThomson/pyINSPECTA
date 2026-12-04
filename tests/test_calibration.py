@@ -12,6 +12,7 @@ from astropy.coordinates import SkyCoord
 from conftest import data_path
 
 from sdhdf import SDHDF, calibration
+from sdhdf.sdhdf import Beam, SubBand
 from sdhdf.skymodel import FluxModel, Source
 
 SOURCE = Source(
@@ -489,3 +490,52 @@ def test_transfer_warns_on_long_gap(caplog):
     )
     calibration.transfer_flux_scale(solution, table, "band_0", 3.5)
     assert "480 min gap" in caplog.text
+
+
+def test_find_cross_scans():
+    arms = [
+        _observation("ra1", 61061.0, 100.0),
+        _observation("dec1", 61061.01, 100.0, direction=(0.0, 1.0)),
+        _observation("elsewhere", 61061.02, 100.0, across=600.0),
+        _observation("ra2", 61061.03, 100.0),
+        _observation("ra3", 61061.04, 100.0),
+        _observation("dec2", 61061.05, 100.0, direction=(0.0, 1.0)),
+    ]
+    pairs = calibration.find_cross_scans(arms, SOURCE.position)
+    names = [(a.filename.name, b.filename.name) for a, b in pairs]
+    assert names == [("ra1", "dec1"), ("ra3", "dec2")]
+
+
+def _sdhdf(ds):
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    band = SubBand("band_0", "beam_0", ds)
+    return SDHDF(metadata, [Beam("beam_0", [band])])
+
+
+def test_calibrate_sdhdf():
+    solutions = calibration.scan_flux_scales(
+        _sdhdf(make_scan((1.0, 0.0))),
+        _sdhdf(make_scan((0.0, 1.0), seed=2)),
+        SOURCE,
+        cold_sky=None,
+    )
+    assert list(solutions) == [("beam_0", "band_0")]
+    calibrated = _sdhdf(_target()).calibrate(solutions)
+    data = calibrated["beam_0"]["band_0"].astronomy_dataset["data"]
+    assert data.sel(polarisation="AA").to_numpy() == pytest.approx(11.5, rel=5e-3)
+    last = calibrated.history.iloc[-1]
+    assert "sdhdf.calibrate" in last.to_numpy().astype(str)
+    with pytest.raises(KeyError, match="No solution"):
+        _sdhdf(_target()).calibrate({})
+
+
+def test_solution_netcdf_roundtrip(tmp_path):
+    solution = _solution()
+    path = tmp_path / "solution.nc"
+    solution.to_netcdf(path)
+    with xr.open_dataset(path) as read:
+        assert read["jy_per_count"].to_numpy() == pytest.approx(
+            solution["jy_per_count"].to_numpy()
+        )
+        assert read.attrs["calibrator"] == "test"
+        assert "relative_gain" in read
