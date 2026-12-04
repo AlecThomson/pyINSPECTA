@@ -222,3 +222,13 @@ def test_apply_flux_calibration_kelvin():
 def test_unknown_unit():
     with pytest.raises(ValueError, match="Unknown unit"):
         calibration.apply_flux_calibration(_target(), _solution(), unit="mJy")
+
+
+def test_diode_off_despite_calibrator_data():
+    # Calibrator data recorded but the diode not switching
+    cold = make_cold_sky(diode_jy=0.0)
+    calibrated = calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=cold
+    )
+    aa = calibrated["data"].sel(polarisation="AA").values
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)

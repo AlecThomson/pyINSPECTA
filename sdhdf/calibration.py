@@ -445,7 +445,8 @@ def apply_flux_calibration(
         calibrator (xr.Dataset, optional): The observation's own calibrator
             data, when the diode was on. Its diode signal tracks the gain,
             and the diode's mean contribution is removed from the astronomy
-            data. Without it the gain is assumed unchanged since calibration.
+            data. Without it, or if its diode signal is below 10% of that at
+            calibration, the gain is assumed unchanged since calibration.
         unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
         duty_cycle (float, optional): Fraction of time the diode is on.
             Defaults to 0.5.
@@ -457,6 +458,16 @@ def apply_flux_calibration(
     diode_counts = None
     if calibrator is not None:
         diode_counts = noise_diode_counts(calibrator)
+        # Some files record calibrator data while the diode was not switching
+        own = float(np.nanmedian(diode_counts.sel(polarisation="AA").values))
+        expected = float(np.nanmedian(solution["counts"].sel(polarisation="AA").values))
+        if not own > 0.1 * expected:
+            logger.warning(
+                f"Noise diode not detected in the calibrator data ({own:.3g} counts, "
+                f"{expected:.3g} at calibration); using the gain from calibration"
+            )
+            diode_counts = None
+    if diode_counts is not None:
         diode_in_data = _interp_frequency(diode_counts, astronomy["frequency"])
         data = data - duty_cycle * diode_in_data.sel(polarisation=data["polarisation"])
     scale = flux_scale(solution, astronomy["frequency"], diode_counts, unit=unit)
