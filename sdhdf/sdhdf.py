@@ -17,7 +17,7 @@ from astropy.units import Quantity
 from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
-from sdhdf import averaging, flagging, history
+from sdhdf import averaging, calibration, flagging, history
 from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -300,6 +300,36 @@ class SubBand:
                 self.astronomy_dataset, time=time, frequency=frequency, method=method
             ),
             calibrator_dataset=calibrator_dataset,
+        )
+
+    def calibrate(
+        self, solution: xr.Dataset, unit: str = "Jy", duty_cycle: float = 0.5
+    ) -> SubBand:
+        """Flux calibrate the astronomy data.
+
+        See :func:`sdhdf.calibration.apply_flux_calibration`. The band's own
+        calibrator data, if recorded, tracks the gain. The calibrator data
+        are left in counts.
+
+        Args:
+            solution (xr.Dataset): Result of
+                :func:`sdhdf.calibration.noise_diode_flux` for this band.
+            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            duty_cycle (float, optional): Fraction of time the diode is on.
+                Defaults to 0.5.
+
+        Returns:
+            SubBand: The calibrated band.
+        """
+        return replace(
+            self,
+            astronomy_dataset=calibration.apply_flux_calibration(
+                self.astronomy_dataset,
+                solution,
+                calibrator=self.calibrator_dataset,
+                unit=unit,
+                duty_cycle=duty_cycle,
+            ),
         )
 
 

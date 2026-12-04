@@ -157,3 +157,68 @@ def test_noise_diode_flux():
     diode = solution["noise_diode"].sel(polarisation=["AA", "BB"])
     assert diode.values == pytest.approx(1.4, rel=3e-3)
     assert solution.attrs["calibrator"] == "test"
+
+
+def _solution():
+    return calibration.noise_diode_flux(
+        make_scan((1.0, 0.0)),
+        make_scan((0.0, 1.0), seed=2),
+        make_cold_sky(diode_jy=1.4),
+        SOURCE,
+    )
+
+
+def _target(gain=100.0, flux=3.0):
+    """Off-source sky of 1000 counts plus an unpolarised source of ``flux`` Jy."""
+    scan = make_scan((1.0, 0.0), gain=gain)
+    gains = np.array([gain, 0.8 * gain, 0, 0])[None, :, None, None]
+    data = 1000 * gains / gain + gains * flux / 2
+    return scan.assign(
+        data=scan["data"].copy(data=np.broadcast_to(data, scan["data"].shape))
+    )
+
+
+def test_apply_flux_calibration_jy():
+    calibrated = calibration.apply_flux_calibration(_target(), _solution())
+    data = calibrated["data"].isel(bin=0)
+    total = (data.sel(polarisation="AA") + data.sel(polarisation="BB")).values
+    sky = 1000 / 100 + 1000 / 100  # the 1000 count baseline in Jy
+    assert total == pytest.approx(3.0 + sky, rel=5e-3)
+    assert calibrated["data"].attrs["units"] == "Jy"
+
+
+def test_apply_flux_calibration_tracks_gain_with_diode():
+    # Gain halved since calibration, and the diode on during the observation
+    target = _target(gain=50.0)
+    cold = make_cold_sky(diode_jy=1.4, gain=50.0)
+    step = cold["on"] - cold["off"]
+    target["data"] = target["data"] + 0.5 * step.isel(time=0).interp(
+        frequency=target["frequency"], kwargs={"fill_value": "extrapolate"}
+    )
+    calibrated = calibration.apply_flux_calibration(
+        target, _solution(), calibrator=cold
+    )
+    aa = calibrated["data"].sel(polarisation="AA").values
+    # 1000 counts of sky is 20 Jy at the new gain
+    assert aa == pytest.approx(1000 / 50 + 1.5, rel=5e-3)
+
+
+def test_apply_flux_calibration_kelvin():
+    solution = _solution()
+    jy = calibration.apply_flux_calibration(_target(), solution)["data"]
+    kelvin = calibration.apply_flux_calibration(_target(), solution, unit="K")["data"]
+    fwhm = (BEAM / FREQUENCY) * u.arcmin
+    solid_angle = np.pi / (4 * np.log(2)) * fwhm**2
+    expected = (1 * u.Jy).to(
+        u.K,
+        equivalencies=u.brightness_temperature(
+            FREQUENCY * u.MHz, beam_area=solid_angle
+        ),
+    )
+    ratio = (kelvin / jy).sel(polarisation="AA").isel(bin=0, time=0).values
+    assert ratio == pytest.approx(expected.value, rel=5e-3)
+
+
+def test_unknown_unit():
+    with pytest.raises(ValueError, match="Unknown unit"):
+        calibration.apply_flux_calibration(_target(), _solution(), unit="mJy")

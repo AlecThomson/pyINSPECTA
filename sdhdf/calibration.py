@@ -358,3 +358,115 @@ def noise_diode_flux(
             "mjd": epoch,
         },
     )
+
+
+def _products_scale(auto: xr.DataArray, polarisations: xr.DataArray) -> xr.DataArray:
+    """Per-product scale from the AA and BB scales; cross products use both."""
+    aa = auto.sel(polarisation="AA", drop=True)
+    bb = auto.sel(polarisation="BB", drop=True)
+    scales = [
+        aa if p == "AA" else bb if p == "BB" else (aa * bb) ** 0.5
+        for p in polarisations.values
+    ]
+    return xr.concat(scales, dim=polarisations)
+
+
+def _interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
+    """Interpolate onto ``frequency``, holding the edge values for half a channel."""
+    grid = np.asarray(arr["frequency"].values)
+    half = 0.5 * float(np.median(np.abs(np.diff(grid))))
+    low, high = grid.min(), grid.max()
+    target = np.asarray(frequency.values)
+    target = np.where((target < low) & (target >= low - half), low, target)
+    target = np.where((target > high) & (target <= high + half), high, target)
+    return arr.interp(frequency=target).assign_coords(frequency=frequency.values)
+
+
+def flux_scale(
+    solution: xr.Dataset,
+    frequency: xr.DataArray,
+    diode_counts: xr.DataArray | None = None,
+    unit: str = "Jy",
+) -> xr.DataArray:
+    """Factor converting counts to ``unit`` for each product, at ``frequency``.
+
+    Args:
+        solution (xr.Dataset): Result of :func:`noise_diode_flux`.
+        frequency (xr.DataArray): Channel frequencies to evaluate at, in the
+            same units as the solution's.
+        diode_counts (xr.DataArray, optional): The diode signal (on - off) of
+            the observation being calibrated. Defaults to the counts from the
+            calibration, assuming the gain has not changed since.
+        unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam brightness
+            temperature using the measured beam solid angle. Defaults to "Jy".
+
+    Returns:
+        xr.DataArray: Scale (polarisation, frequency).
+    """
+    counts = solution["counts"] if diode_counts is None else diode_counts
+    counts = counts.interp(frequency=solution["frequency"])
+    auto = solution["noise_diode"] / counts
+    scale = _interp_frequency(
+        _products_scale(auto.sel(polarisation=["AA", "BB"]), solution["polarisation"]),
+        frequency,
+    )
+    if unit == "Jy":
+        return scale
+    if unit == "K":
+        frequency_unit = u.Unit(solution["frequency"].attrs.get("units", "MHz"))
+        solid_angle = _interp_frequency(solution["beam_solid_angle"], frequency)
+        # Rayleigh-Jeans main-beam brightness temperature
+        jy_to_k = (1 * u.Jy).to_value(
+            u.K,
+            equivalencies=u.brightness_temperature(
+                np.asarray(frequency.values) * frequency_unit,
+                beam_area=np.asarray(solid_angle.values) * u.sr,
+            ),
+        )
+        return scale * xr.DataArray(
+            jy_to_k, dims="frequency", coords={"frequency": frequency.values}
+        )
+    msg = f"Unknown unit '{unit}', expected 'Jy' or 'K'"
+    raise ValueError(msg)
+
+
+def apply_flux_calibration(
+    astronomy: xr.Dataset,
+    solution: xr.Dataset,
+    calibrator: xr.Dataset | None = None,
+    unit: str = "Jy",
+    duty_cycle: float = 0.5,
+) -> xr.Dataset:
+    """Flux calibrate a band's astronomy data.
+
+    Args:
+        astronomy (xr.Dataset): Astronomy dataset, in counts.
+        solution (xr.Dataset): Result of :func:`noise_diode_flux`.
+        calibrator (xr.Dataset, optional): The observation's own calibrator
+            data, when the diode was on. Its diode signal tracks the gain,
+            and the diode's mean contribution is removed from the astronomy
+            data. Without it the gain is assumed unchanged since calibration.
+        unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+        duty_cycle (float, optional): Fraction of time the diode is on.
+            Defaults to 0.5.
+
+    Returns:
+        xr.Dataset: The calibrated dataset.
+    """
+    data = astronomy["data"]
+    diode_counts = None
+    if calibrator is not None:
+        diode_counts = noise_diode_counts(calibrator)
+        diode_in_data = _interp_frequency(diode_counts, astronomy["frequency"])
+        data = data - duty_cycle * diode_in_data.sel(polarisation=data["polarisation"])
+    scale = flux_scale(solution, astronomy["frequency"], diode_counts, unit=unit)
+    calibrated = (data * scale.sel(polarisation=data["polarisation"])).astype(
+        astronomy["data"].dtype
+    )
+    attrs = {**astronomy["data"].attrs, "units": unit}
+    for key in ("UNIT", "unit"):
+        if key in attrs:
+            attrs[key] = unit
+    return astronomy.assign(
+        data=calibrated.transpose(*astronomy["data"].dims).assign_attrs(attrs)
+    )
