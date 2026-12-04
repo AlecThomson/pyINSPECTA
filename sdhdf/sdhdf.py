@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -17,7 +17,7 @@ from astropy.units import Quantity
 from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
-from sdhdf import averaging, flagging, history
+from sdhdf import averaging, calibration, flagging, history
 from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -302,6 +302,44 @@ class SubBand:
             calibrator_dataset=calibrator_dataset,
         )
 
+    def calibrate(
+        self,
+        solution: xr.Dataset,
+        unit: str = "Jy",
+        duty_cycle: float = 0.5,
+        diode: bool | None = None,
+    ) -> SubBand:
+        """Flux calibrate the astronomy data.
+
+        See :func:`sdhdf.calibration.apply_flux_calibration`. The band's own
+        calibrator data, if recorded, tracks the gain. The calibrator data
+        are left in counts.
+
+        Args:
+            solution (xr.Dataset): Result of
+                :func:`sdhdf.calibration.noise_diode_flux` for this band.
+            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            duty_cycle (float, optional): Fraction of time the diode is on.
+                Defaults to 0.5.
+            diode (bool, optional): Override whether the diode was on. None
+                (the default) detects it from the calibrator data; use False
+                for files whose calibration metadata is wrong.
+
+        Returns:
+            SubBand: The calibrated band.
+        """
+        return replace(
+            self,
+            astronomy_dataset=calibration.apply_flux_calibration(
+                self.astronomy_dataset,
+                solution,
+                calibrator=self.calibrator_dataset,
+                unit=unit,
+                duty_cycle=duty_cycle,
+                diode=diode,
+            ),
+        )
+
 
 def _select_polarisation(ds: xr.Dataset, polarisation: int | str) -> xr.Dataset:
     if isinstance(polarisation, str):
@@ -510,6 +548,74 @@ class SDHDF:
         """Copy with a row added to the history table."""
         return replace(
             self, metadata=self.metadata.with_history(process, description, arguments)
+        )
+
+    def calibrate(
+        self,
+        solutions: Mapping[tuple[str, str], xr.Dataset],
+        unit: str = "Jy",
+        duty_cycle: float = 0.5,
+        diode: bool | None = None,
+    ) -> SDHDF:
+        """Flux calibrate every band, recording the solutions in the history.
+
+        See :meth:`SubBand.calibrate`.
+
+        Args:
+            solutions (Mapping): Solution for each (beam label, band label),
+                e.g. from :func:`sdhdf.calibration.scan_flux_scales`.
+            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            duty_cycle (float, optional): Fraction of time the diode is on.
+                Defaults to 0.5.
+            diode (bool, optional): Override whether the diode was on. None
+                (the default) detects it from the calibrator data.
+
+        Returns:
+            SDHDF: The calibrated copy.
+
+        Raises:
+            KeyError: If a band has no solution.
+        """
+        missing = [
+            (sb.beam_label, sb.label)
+            for sb in self.subbands
+            if (sb.beam_label, sb.label) not in solutions
+        ]
+        if missing:
+            msg = f"No solution for {missing}"
+            raise KeyError(msg)
+        calibrated = self.map_subbands(
+            lambda sb: sb.calibrate(
+                solutions[(sb.beam_label, sb.label)],
+                unit=unit,
+                duty_cycle=duty_cycle,
+                diode=diode,
+            )
+        )
+        used = [solutions[(sb.beam_label, sb.label)].attrs for sb in self.subbands]
+        transferred = sorted(
+            {
+                f"{a['transferred_to_mjd']:.5f}"
+                for a in used
+                if "transferred_to_mjd" in a
+            }
+        )
+        return calibrated.with_history(
+            "sdhdf.calibrate",
+            f"Flux calibrated to {unit}",
+            {
+                "unit": unit,
+                "diode": str(diode),
+                "calibrator": ", ".join(sorted({a["calibrator"] for a in used})),
+                "flux_reference": ", ".join(
+                    sorted({a["flux_reference"] for a in used})
+                ),
+                "calibrator_mjd": ", ".join(
+                    sorted({f"{a['scan_mjd']:.5f}" for a in used})
+                ),
+                "elevation_corrected": str(all("elevation" in a for a in used)),
+                "transferred_to_mjd": ", ".join(transferred) or "none",
+            },
         )
 
     def load(self, progress: bool = True) -> SDHDF:

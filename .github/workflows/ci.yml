@@ -26,7 +26,8 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          # The mypy hook installs h5py, which has no wheels for the newest Python yet
+          python-version: "3.13"
       - uses: pre-commit/action@v3.0.1
         with:
           extra_args: --hook-stage manual --all-files

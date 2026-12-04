@@ -1,0 +1,1029 @@
+"""Flux calibration from cross scans of calibrators and a switched noise diode.
+
+A cross scan (two arms through a calibrator with a known flux density) gives
+Jy per count, valid while the gain stays the same. :func:`system_power` finds
+where the gain changed, and :func:`transfer_flux_scale` carries the scale
+across those steps. The noise diode's on - off signal, measured with the same
+gain, expresses the diode in Jy, so observations with the diode on track
+their own gain. Data are corrected for the dish gain at each elevation.
+"""
+
+from __future__ import annotations
+
+import sys
+import warnings
+from collections.abc import Sequence
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import astropy.units as u
+import numpy as np
+import pandas as pd
+import xarray as xr
+from astropy.coordinates import SkyCoord
+from astropy.time import Time
+from astropy.units import Quantity
+from numpy.typing import NDArray
+from scipy.optimize import curve_fit
+
+from sdhdf import averaging
+from sdhdf.logger import logger
+from sdhdf.skymodel import Source
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+if TYPE_CHECKING:
+    from sdhdf.sdhdf import SDHDF
+
+
+def _gaussian(
+    x: NDArray[np.float64], fwhm: NDArray[np.float64] | float
+) -> NDArray[np.float64]:
+    result: NDArray[np.float64] = np.exp(-4 * np.log(2) * (x / fwhm) ** 2)
+    return result
+
+
+def _gaussian_with_baseline(
+    x: NDArray[np.float64],
+    amplitude: float,
+    centre: float,
+    fwhm: float,
+    offset: float,
+    slope: float,
+) -> NDArray[np.float64]:
+    return amplitude * _gaussian(x - centre, fwhm) + offset + slope * x
+
+
+def _frequency_unit(ds: xr.Dataset) -> u.UnitBase:
+    return u.Unit(ds["frequency"].attrs.get("units", "MHz"))
+
+
+def _pointing(ds: xr.Dataset) -> SkyCoord:
+    return SkyCoord(
+        ds["RIGHT_ASCENSION"].to_numpy().astype(str),
+        ds["DECLINATION"].to_numpy().astype(str),
+        unit=(u.hourangle, u.deg),
+    )
+
+
+def scan_offsets(
+    ds: xr.Dataset, position: SkyCoord
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Offsets of each integration from ``position``, along and across the scan.
+
+    Args:
+        ds (xr.Dataset): Band dataset with ``RIGHT_ASCENSION`` and
+            ``DECLINATION`` coordinates.
+        position (SkyCoord): Source position.
+
+    Returns:
+        tuple: Offsets along and across the scan (arcmin), and the scan
+        direction as an (east, north) unit vector.
+    """
+    pointing = _pointing(ds)
+    east, north = position.spherical_offsets_to(pointing)
+    offsets = np.stack([east.to_value(u.arcmin), north.to_value(u.arcmin)], axis=-1)
+    direction = offsets[-1] - offsets[0]
+    direction /= np.hypot(*direction)
+    normal = np.array([-direction[1], direction[0]])
+    return offsets @ direction, offsets @ normal, direction
+
+
+def _unflagged_weights(ds: xr.Dataset, dims: tuple[str, ...]) -> NDArray[np.float64]:
+    weights = (ds["weights"] * ~ds["flags"]).astype(np.float64)
+    shape = xr.ones_like(ds["data"].isel(bin=0, polarisation=0), dtype=np.float64)
+    return np.asarray(
+        (weights * shape).transpose(*dims).fillna(0).to_numpy(), dtype=np.float64
+    )
+
+
+def fit_cross_scan(
+    ds: xr.Dataset, position: SkyCoord, n_shape_bins: int = 16
+) -> xr.Dataset:
+    """Fit a Gaussian beam plus a linear baseline to one arm of a cross scan.
+
+    The beam centre and width are fitted to the total power (AA + BB) in
+    ``n_shape_bins`` frequency bins and interpolated across the band. The
+    amplitude and baseline of each channel and polarisation are then a
+    weighted linear least-squares fit.
+
+    Args:
+        ds (xr.Dataset): Astronomy dataset of the scan.
+        position (SkyCoord): Calibrator position.
+        n_shape_bins (int, optional): Number of frequency bins for the beam
+            shape fit. Defaults to 16.
+
+    Returns:
+        xr.Dataset: ``amplitude``, ``amplitude_error`` and the off-source
+        ``baseline`` at the source (polarisation, frequency) in the data's
+        units, ``centre`` and ``fwhm`` (frequency) in arcmin. The scan
+        geometry is kept in the attributes.
+    """
+    along, across, direction = scan_offsets(ds, position)
+    data = np.asarray(
+        ds["data"]
+        .isel(bin=0)
+        .transpose("polarisation", "frequency", "time")
+        .to_numpy(),
+        dtype=np.float64,
+    )
+    weights = _unflagged_weights(ds, ("frequency", "time"))
+    data = np.where(weights > 0, np.nan_to_num(data), 0)
+    polarisations = list(ds["polarisation"].to_numpy())
+    total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
+
+    frequency = np.asarray(ds["frequency"].to_numpy(), dtype=np.float64)
+    # The median over channels keeps narrowband RFI out of the beam shape
+    total = np.where(weights > 0, total, np.nan)
+    half_length = np.ptp(along) / 2
+    bin_centre, bin_fwhm_frequency = [], []
+    for channels in np.array_split(np.arange(frequency.size), n_shape_bins):
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            profile = np.nanmedian(total[channels], axis=0)
+        use = np.isfinite(profile)
+        if use.sum() < 10:
+            continue
+        x, profile = along[use], profile[use]
+        baseline = np.median(profile)
+        p0 = [profile.max() - baseline, 0.0, half_length / 4, baseline, 0.0]
+        bounds = (
+            [0, -half_length / 2, 0, -np.inf, -np.inf],
+            [np.inf, half_length / 2, half_length, np.inf, np.inf],
+        )
+        try:
+            popt, _ = curve_fit(
+                _gaussian_with_baseline, x, profile, p0=p0, bounds=bounds
+            )
+        except (RuntimeError, ValueError):
+            continue
+        bin_centre.append(popt[1])
+        bin_fwhm_frequency.append(popt[2] * frequency[channels].mean())
+    if not bin_centre:
+        msg = "Could not fit the beam in any frequency bin"
+        raise RuntimeError(msg)
+    # The beam scales as 1 / frequency
+    centre = np.full(frequency.size, np.median(bin_centre))
+    fwhm = np.median(bin_fwhm_frequency) / frequency
+
+    # (frequency, time, 3) design matrix: beam, offset, slope
+    design = np.stack(
+        [
+            _gaussian(along[None, :] - centre[:, None], fwhm[:, None]),
+            np.ones((frequency.size, along.size)),
+            np.broadcast_to(along, (frequency.size, along.size)),
+        ],
+        axis=-1,
+    )
+    normal_matrix = np.einsum("fti,ft,ftj->fij", design, weights, design)
+    singular = np.linalg.cond(normal_matrix) > 1e12
+    normal_matrix[singular] = np.eye(3)
+    covariance = np.linalg.inv(normal_matrix)
+    params = np.einsum("fij,ftj,ft,pft->pfi", covariance, design, weights, data)
+    residual = data - np.einsum("fti,pfi->pft", design, params)
+    n_good = (weights > 0).sum(axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scale = (weights * residual**2).sum(axis=-1) / (n_good - 3)
+        amplitude_error = np.sqrt(scale * covariance[:, 0, 0])
+    amplitude = np.where(singular | (n_good <= 3), np.nan, params[..., 0])
+    baseline = params[..., 1] + params[..., 2] * centre
+
+    dims = ("polarisation", "frequency")
+    data_units = ds["data"].attrs.get("units")
+    units = {"units": data_units} if data_units is not None else {}
+    return xr.Dataset(
+        {
+            "amplitude": (dims, amplitude, units),
+            "amplitude_error": (
+                dims,
+                amplitude_error,
+                units,
+            ),
+            "baseline": (dims, baseline, units),
+            "centre": ("frequency", centre, {"units": "arcmin"}),
+            "fwhm": ("frequency", fwhm, {"units": "arcmin"}),
+        },
+        coords={
+            "polarisation": ds["polarisation"].to_numpy(),
+            "frequency": ("frequency", frequency, ds["frequency"].attrs),
+        },
+        attrs={
+            "direction_east": direction[0],
+            "direction_north": direction[1],
+            "across": float(np.median(across)),
+            "mjd": float(ds["time"].mean()),
+        },
+    )
+
+
+def cross_scan_peak(first: xr.Dataset, second: xr.Dataset) -> xr.Dataset:
+    """Peak beam response from two arms of a cross scan.
+
+    The two arms' beam centres locate the source. Each arm's amplitude is
+    corrected for how far the arm passed from it, using the beam width
+    measured by the other arm, and the two are averaged.
+
+    Args:
+        first (xr.Dataset): :func:`fit_cross_scan` result for one arm.
+        second (xr.Dataset): The same for the other arm.
+
+    Returns:
+        xr.Dataset: ``peak``, ``peak_error`` and off-source ``baseline``
+        (polarisation, frequency), ``beam_solid_angle`` (frequency, sr) and the source's ``offset_east``
+        and ``offset_north`` from its catalogue position (frequency, arcmin).
+    """
+    second = second.interp(frequency=first["frequency"])
+    directions = np.array(
+        [
+            [first.attrs["direction_east"], first.attrs["direction_north"]],
+            [second.attrs["direction_east"], second.attrs["direction_north"]],
+        ]
+    )
+    if abs(np.linalg.det(directions)) < 0.5:
+        msg = "The two scan arms are too close to parallel"
+        raise ValueError(msg)
+    centres = np.stack(
+        [first["centre"].to_numpy(), second["centre"].to_numpy()], axis=-1
+    )
+    source_offset = np.linalg.solve(directions, centres[..., None])[..., 0]
+
+    peaks, variances = [], []
+    for arm, other in ((first, second), (second, first)):
+        normal = np.array([-arm.attrs["direction_north"], arm.attrs["direction_east"]])
+        miss = source_offset @ normal - arm.attrs["across"]
+        correction = 1 / _gaussian(miss, other["fwhm"].to_numpy())
+        peaks.append(arm["amplitude"] * correction)
+        variances.append((arm["amplitude_error"] * correction) ** 2)
+    inverse_variance = 1 / variances[0] + 1 / variances[1]
+    peak = (peaks[0] / variances[0] + peaks[1] / variances[1]) / inverse_variance
+    peak = peak.fillna(0.5 * (peaks[0] + peaks[1]))
+
+    solid_angle = (
+        np.pi
+        / (4 * np.log(2))
+        * (first["fwhm"] * second["fwhm"]).to_numpy()
+        * u.arcmin**2
+    ).to_value(u.sr)
+    return xr.Dataset(
+        {
+            "peak": peak.assign_attrs(first["amplitude"].attrs),
+            "peak_error": ((1 / inverse_variance) ** 0.5).assign_attrs(
+                first["amplitude"].attrs
+            ),
+            "baseline": 0.5 * (first["baseline"] + second["baseline"]),
+            "beam_solid_angle": ("frequency", solid_angle, {"units": "sr"}),
+            "offset_east": ("frequency", source_offset[:, 0], {"units": "arcmin"}),
+            "offset_north": ("frequency", source_offset[:, 1], {"units": "arcmin"}),
+        },
+        attrs={"mjd": 0.5 * (first.attrs["mjd"] + second.attrs["mjd"])},
+    )
+
+
+def noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:
+    """Time-averaged noise diode signal (on - off) of each polarisation and channel.
+
+    Args:
+        calibrator (xr.Dataset): Calibrator dataset with ``on`` and ``off``.
+
+    Returns:
+        xr.DataArray: Weighted mean of on - off (polarisation, frequency).
+    """
+    weights = (calibrator["weights"] * ~calibrator["flags"]).astype(np.float64)
+    difference = (calibrator["on"] - calibrator["off"]).isel(bin=0)
+    weights = weights.broadcast_like(difference)
+    counts = (difference * weights).sum("time") / weights.sum("time")
+    return (
+        counts.transpose("polarisation", "frequency")
+        .compute()
+        .assign_attrs(calibrator["on"].attrs)
+    )
+
+
+def channel_width(ds: xr.Dataset) -> Quantity:
+    """Median channel width of a band dataset, in the file's units."""
+    width = float(np.median(np.abs(np.diff(ds["frequency"].to_numpy()))))
+    return width * _frequency_unit(ds)
+
+
+def gain_elevation_curves(path: str | Path | None = None) -> pd.DataFrame:
+    """Normalised gain-elevation curves of the dish.
+
+    Args:
+        path (str | Path, optional): TOML file of curves, in the format of
+            ``sdhdf/data/gain_elevation.toml``. Defaults to the built-in
+            Murriyang UWL curves.
+
+    Returns:
+        pd.DataFrame: One row per curve: ``frequency`` (MHz), ``mjd``,
+        ``elevation_min``, ``elevation_max`` (deg) and ``coefficients``.
+    """
+    text = (
+        Path(path).read_text(encoding="utf-8")
+        if path is not None
+        else (resources.files("sdhdf.data") / "gain_elevation.toml").read_text(
+            encoding="utf-8"
+        )
+    )
+    rows = [
+        {
+            "frequency": Quantity(curve["frequency"]).to_value(u.MHz),
+            "mjd": Time(str(curve["date"])).mjd,
+            "elevation_min": curve["elevation_range"][0],
+            "elevation_max": curve["elevation_range"][1],
+            "coefficients": tuple(curve["coefficients"]),
+        }
+        for curve in tomllib.loads(text)["curve"]
+    ]
+    return pd.DataFrame(rows)
+
+
+def relative_gain(
+    elevation: NDArray[np.float64],
+    frequency: Quantity,
+    mjd: float,
+    curves: pd.DataFrame,
+) -> NDArray[np.float64]:
+    """Dish gain relative to its peak, from the curves nearest in time to ``mjd``.
+
+    Each curve is held at its end values outside its elevation range, and
+    curves are interpolated linearly in frequency, held flat beyond the
+    lowest and highest.
+
+    Args:
+        elevation (NDArray): Elevations in degrees.
+        frequency (Quantity): Frequencies.
+        mjd (float): Epoch, to pick between curves at the same frequency.
+        curves (pd.DataFrame): Result of :func:`gain_elevation_curves`.
+
+    Returns:
+        NDArray: Relative gain (elevation, frequency).
+    """
+    elevation = np.atleast_1d(np.asarray(elevation, dtype=float))
+    nodes: list[float] = []
+    gains = []
+    for node in sorted(set(curves["frequency"])):
+        group = curves[curves["frequency"] == node]
+        curve = group.iloc[int(np.argmin(np.abs(group["mjd"].to_numpy() - mjd)))]
+        clipped = np.clip(elevation, curve["elevation_min"], curve["elevation_max"])
+        nodes.append(float(node))
+        gains.append(np.polynomial.polynomial.polyval(clipped, curve["coefficients"]))
+    by_elevation = np.array(gains).T
+    target = np.atleast_1d(frequency.to_value(u.MHz))
+    return np.array([np.interp(target, nodes, row) for row in by_elevation])
+
+
+def _elevation(ds: xr.Dataset) -> xr.DataArray:
+    if "ELEVATION_ANGLE" not in ds.coords:
+        msg = "No ELEVATION_ANGLE in the data; pass gain_elevation=False to skip it"
+        raise ValueError(msg)
+    return ds["ELEVATION_ANGLE"].astype(float)
+
+
+def scan_flux_scale(
+    first_scan: xr.Dataset,
+    second_scan: xr.Dataset,
+    source: Source,
+    *,
+    mjd: float | None = None,
+    n_shape_bins: int = 16,
+    gain_elevation: bool | str | Path = True,
+) -> xr.Dataset:
+    """Flux scale (Jy per count) from a cross scan of a flux calibrator.
+
+    The scale holds for any data taken with the same gain, which
+    :func:`system_power` can check. The calibrator is taken as unpolarised,
+    giving half its flux density to each of AA and BB.
+
+    Args:
+        first_scan (xr.Dataset): Astronomy dataset of one arm.
+        second_scan (xr.Dataset): Astronomy dataset of the other arm.
+        source (Source): The flux calibrator.
+        mjd (float, optional): Epoch for the flux model. Defaults to the
+            time of the scans.
+        n_shape_bins (int, optional): See :func:`fit_cross_scan`.
+        gain_elevation (bool | str | Path, optional): Correct for the dish
+            gain at the calibrator's elevation, so the scale is for peak
+            gain. True uses the built-in curves, a path a curve file of the
+            same format, False none. Defaults to True.
+
+    Returns:
+        xr.Dataset: ``jy_per_count`` (polarisation, frequency), the
+        cross-scan ``peak`` and off-source ``baseline``, the
+        ``beam_solid_angle`` and, when correcting for elevation, the
+        ``relative_gain`` (elevation, frequency) to apply to the data.
+    """
+    scans = (first_scan, second_scan)
+    arms = [
+        fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins)
+        for scan in scans
+    ]
+    peak = cross_scan_peak(*arms)
+    autos = ["AA", "BB"]
+    scan_mjd = peak.attrs["mjd"]
+    epoch = scan_mjd if mjd is None else mjd
+    model = source.flux_model(epoch)
+    frequency = peak["frequency"].to_numpy() * _frequency_unit(first_scan)
+    flux_density = xr.DataArray(
+        model.flux_density(frequency).to_value(u.Jy),
+        dims="frequency",
+        coords={"frequency": peak["frequency"]},
+    )
+    auto = (flux_density / 2) / peak["peak"].sel(polarisation=autos)
+    solution = xr.Dataset(
+        {
+            "jy_per_count": _products_scale(auto, peak["polarisation"]),
+            "peak": peak["peak"],
+            "baseline": peak["baseline"].sel(polarisation=autos),
+            "beam_solid_angle": peak["beam_solid_angle"],
+        },
+        attrs={
+            "calibrator": source.name,
+            "flux_reference": model.reference,
+            "mjd": epoch,
+            "scan_mjd": scan_mjd,
+        },
+    )
+    if gain_elevation is False:
+        logger.info("No gain-elevation correction")
+        return solution
+    curves = gain_elevation_curves(None if gain_elevation is True else gain_elevation)
+    elevation = float(np.mean([float(_elevation(scan).mean()) for scan in scans]))
+    grid = np.arange(0, 90.5, 0.5)
+    gain = xr.DataArray(
+        relative_gain(grid, frequency, scan_mjd, curves),
+        dims=("elevation", "frequency"),
+        coords={"elevation": grid, "frequency": peak["frequency"]},
+    )
+    at_calibrator = gain.interp(elevation=elevation)
+    logger.info(
+        f"{source.name} at elevation {elevation:.1f} deg, relative gain "
+        f"{float(at_calibrator.median()):.3f}"
+    )
+    return solution.assign(
+        jy_per_count=solution["jy_per_count"] * at_calibrator.drop_vars("elevation"),
+        relative_gain=gain,
+    ).assign_attrs(elevation=elevation)
+
+
+def add_noise_diode(solution: xr.Dataset, cold_sky: xr.Dataset) -> xr.Dataset:
+    """Express the noise diode in Jy using a flux scale with the same gain.
+
+    Args:
+        solution (xr.Dataset): Flux scale, e.g. from :func:`scan_flux_scale`,
+            valid for the gain of ``cold_sky``.
+        cold_sky (xr.Dataset): Calibrator dataset of a pointing with the
+            diode on.
+
+    Returns:
+        xr.Dataset: ``solution`` on the diode's channels, with the diode's
+        ``noise_diode`` (Jy) and ``counts``.
+    """
+    counts = noise_diode_counts(cold_sky)
+    solution = solution.interp(frequency=counts["frequency"])
+    noise_diode = counts * solution["jy_per_count"].sel(
+        polarisation=counts["polarisation"]
+    )
+    logger.info(
+        f"Noise diode median {float(noise_diode.sel(polarisation='AA').median()):.3f} "
+        "Jy (AA)"
+    )
+    return solution.assign(
+        noise_diode=noise_diode.assign_attrs(units="Jy"), counts=counts
+    )
+
+
+def find_cross_scans(
+    observations: Sequence[SDHDF],
+    position: SkyCoord,
+    radius: Quantity = 10 * u.arcmin,
+    max_length: Quantity = 5 * u.deg,
+) -> list[tuple[SDHDF, SDHDF]]:
+    """Pairs of cross-scan arms through ``position``, in time order.
+
+    An arm is a scan shorter than ``max_length`` passing within ``radius`` of
+    the source. Consecutive arms in clearly different directions are paired.
+
+    Args:
+        observations (Sequence[SDHDF]): Observations to search.
+        position (SkyCoord): Source position.
+        radius (Quantity, optional): Largest miss distance. Defaults to 10
+            arcmin.
+        max_length (Quantity, optional): Longest arm. Defaults to 5 deg.
+
+    Returns:
+        list[tuple[SDHDF, SDHDF]]: The arms of each cross scan.
+    """
+    arms = []
+    for obs in sorted(
+        observations,
+        key=lambda o: float(o.subbands[0].astronomy_dataset["time"].min()),
+    ):
+        ds = obs.subbands[0].astronomy_dataset
+        pointing = _pointing(ds)
+        length = pointing[0].separation(pointing[-1])
+        if (
+            length < max_length
+            and length > 2 * radius
+            and pointing.separation(position).min() < radius
+        ):
+            arms.append((obs, scan_offsets(ds, position)[2]))
+    pairs = []
+    index = 0
+    while index < len(arms) - 1:
+        (first, direction), (second, other) = arms[index], arms[index + 1]
+        if abs(float(direction @ other)) < 0.5:
+            pairs.append((first, second))
+            index += 2
+        else:
+            index += 1
+    return pairs
+
+
+def scan_flux_scales(
+    first_scan: SDHDF,
+    second_scan: SDHDF,
+    source: Source,
+    cold_sky: SDHDF | None = None,
+    **kwargs: Any,
+) -> dict[tuple[str, str], xr.Dataset]:
+    """:func:`scan_flux_scale` for every band of a cross scan.
+
+    Args:
+        first_scan (SDHDF): One arm.
+        second_scan (SDHDF): The other arm.
+        source (Source): The flux calibrator.
+        cold_sky (SDHDF, optional): A pointing with the diode on, with the
+            same gain, to express the diode in Jy (:func:`add_noise_diode`).
+        **kwargs: Passed to :func:`scan_flux_scale`.
+
+    Returns:
+        dict: Solutions keyed by (beam label, band label).
+    """
+    solutions = {}
+    for first in first_scan.subbands:
+        key = (first.beam_label, first.label)
+        second = second_scan[first.beam_label][first.label]
+        solution = scan_flux_scale(
+            first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
+        )
+        if cold_sky is not None:
+            calibrator = cold_sky[first.beam_label][first.label].calibrator_dataset
+            if calibrator is None:
+                msg = f"No calibrator data in the cold-sky pointing for {key}"
+                raise ValueError(msg)
+            solution = add_noise_diode(solution, calibrator)
+        solutions[key] = solution
+    return solutions
+
+
+def _diode_off_level(calibrator: xr.Dataset) -> xr.DataArray:
+    weights = (calibrator["weights"] * ~calibrator["flags"]).astype(np.float64)
+    off = calibrator["off"].isel(bin=0)
+    weights = weights.broadcast_like(off)
+    level = (off * weights).sum("time") / weights.sum("time")
+    return level.transpose("polarisation", "frequency").compute()
+
+
+def noise_diode_flux(
+    first_scan: xr.Dataset,
+    second_scan: xr.Dataset,
+    cold_sky: xr.Dataset,
+    source: Source,
+    *,
+    assume: str,
+    mjd: float | None = None,
+    n_shape_bins: int = 16,
+    gain_elevation: bool | str | Path = True,
+) -> xr.Dataset:
+    """Flux density of the noise diode from a cross scan of a flux calibrator.
+
+    Combines :func:`scan_flux_scale` and :func:`add_noise_diode`. The
+    calibrator scans (diode off) and the cold-sky diode reference may be
+    taken with different gains, for example in different sessions.
+    ``assume`` says how to relate them:
+
+    - ``"gain"``: the gain did not change between them.
+    - ``"system_temperature"``: the gain may have changed but the system
+      temperature did not, so each is scaled by its own off-source power.
+
+    When the gain changed between sessions, :func:`transfer_flux_scale`
+    across a measured gain step is better than either.
+
+    The off-source power ratio between the two is stored and logged, with a
+    warning if it differs from 1 by more than 10% when assuming constant gain.
+    The scans are averaged to the diode's channel width when finer.
+
+    Args:
+        first_scan (xr.Dataset): Astronomy dataset of one arm (diode off).
+        second_scan (xr.Dataset): Astronomy dataset of the other arm.
+        cold_sky (xr.Dataset): Calibrator dataset of a cold-sky pointing with
+            the diode on.
+        source (Source): The flux calibrator.
+        assume (str): ``"gain"`` or ``"system_temperature"``, see above.
+        mjd (float, optional): Epoch for the flux model. Defaults to the
+            time of the scans.
+        n_shape_bins (int, optional): See :func:`fit_cross_scan`.
+        gain_elevation (bool | str | Path, optional): See
+            :func:`scan_flux_scale`.
+
+    Returns:
+        xr.Dataset: :func:`add_noise_diode` result, with the
+        ``system_power_ratio`` (calibrator / reference off-source power).
+    """
+    if assume not in ("gain", "system_temperature"):
+        msg = f"assume must be 'gain' or 'system_temperature', got {assume!r}"
+        raise ValueError(msg)
+    diode_width = channel_width(cold_sky)
+    first_scan, second_scan = (
+        averaging.average(scan, frequency=diode_width)
+        if channel_width(scan) < 0.75 * diode_width
+        else scan
+        for scan in (first_scan, second_scan)
+    )
+    solution = scan_flux_scale(
+        first_scan,
+        second_scan,
+        source,
+        mjd=mjd,
+        n_shape_bins=n_shape_bins,
+        gain_elevation=gain_elevation,
+    ).interp(frequency=cold_sky["frequency"])
+    autos = ["AA", "BB"]
+    power_ratio = solution["baseline"] / _diode_off_level(cold_sky).sel(
+        polarisation=autos
+    )
+    hours = 24 * (float(cold_sky["time"].mean()) - solution.attrs["scan_mjd"])
+    ratio_aa = float(power_ratio.sel(polarisation="AA").median())
+    ratio_bb = float(power_ratio.sel(polarisation="BB").median())
+    logger.info(
+        f"Diode reference is {hours:+.1f} h from the {source.name} scans; "
+        f"off-source power ratio (calibrator / reference) AA {ratio_aa:.3f}, "
+        f"BB {ratio_bb:.3f}; assuming constant {assume.replace('_', ' ')}"
+    )
+    if assume == "gain" and max(abs(ratio_aa - 1), abs(ratio_bb - 1)) > 0.1:
+        logger.warning(
+            f"Off-source power differs by more than 10% between the {source.name} "
+            f"scans and the diode reference ({hours:+.1f} h): the gain may have "
+            "changed. Consider transfer_flux_scale or assume='system_temperature'."
+        )
+    ratio = _products_scale(power_ratio, solution["polarisation"])
+    if assume == "system_temperature":
+        solution["jy_per_count"] = solution["jy_per_count"] * ratio
+    return (
+        add_noise_diode(solution, cold_sky)
+        .assign(system_power_ratio=ratio)
+        .assign_attrs(assume=assume, hours_to_reference=hours)
+    )
+
+
+def transfer_flux_scale(
+    solution: xr.Dataset,
+    power: pd.DataFrame,
+    band: str,
+    mjd: float,
+    beam: str | None = None,
+) -> xr.Dataset:
+    """Carry a flux scale across the gain steps between its scans and ``mjd``.
+
+    Args:
+        solution (xr.Dataset): Flux scale for ``band``, e.g. from
+            :func:`scan_flux_scale`.
+        power (pd.DataFrame): :func:`system_power` table of the files from
+            the calibrator to the target, without gaps.
+        band (str): Band label of the solution.
+        mjd (float): A time during the target observation.
+        beam (str, optional): Beam label. Needed if ``power`` has several.
+
+    Returns:
+        xr.Dataset: The solution with ``jy_per_count`` (and diode ``counts``)
+        for the gain at ``mjd``.
+    """
+    rows = power[power["band"] == band]
+    if beam is not None:
+        rows = rows[rows["beam"] == beam]
+    if len(set(rows["beam"])) > 1:
+        msg = "power has several beams; pass beam"
+        raise ValueError(msg)
+    start = solution.attrs["scan_mjd"]
+    low, high = sorted((start, mjd))
+    steps = rows[(rows["mjd"] > low) & (rows["mjd"] <= high) & rows["gain_step"]]
+    gain = xr.DataArray(
+        [float(steps["AA_step"].prod()), float(steps["BB_step"].prod())],
+        dims="polarisation",
+        coords={"polarisation": ["AA", "BB"]},
+    )
+    if mjd < start:
+        gain = 1 / gain
+    for row in steps.itertuples():
+        logger.info(
+            f"{band}: gain step at MJD {row.mjd:.4f} (AA {row.AA_step:.3f}, "
+            f"BB {row.BB_step:.3f}, after a {row.gap_minutes:.1f} min gap)"
+        )
+        if row.gap_minutes > 10:
+            logger.warning(
+                f"{band}: the gain step at MJD {row.mjd:.4f} spans a "
+                f"{row.gap_minutes:.0f} min gap, so the sky and elevation changed too"
+            )
+    scale = _products_scale(gain, solution["polarisation"])
+    transferred = solution.assign(jy_per_count=solution["jy_per_count"] / scale)
+    if "counts" in solution:
+        transferred["counts"] = solution["counts"] * scale.sel(
+            polarisation=solution["counts"]["polarisation"]
+        )
+    return transferred.assign_attrs(transferred_to_mjd=mjd)
+
+
+def _products_scale(auto: xr.DataArray, polarisations: xr.DataArray) -> xr.DataArray:
+    """Per-product scale from the AA and BB scales; cross products use both."""
+    aa = auto.sel(polarisation="AA", drop=True)
+    bb = auto.sel(polarisation="BB", drop=True)
+    scales = [
+        aa if p == "AA" else bb if p == "BB" else (aa * bb) ** 0.5
+        for p in polarisations.to_numpy()
+    ]
+    return xr.concat(scales, dim=polarisations)
+
+
+def _interp_frequency(arr: xr.DataArray, frequency: xr.DataArray) -> xr.DataArray:
+    """Interpolate onto ``frequency``, holding the edge values for half a channel."""
+    grid = np.asarray(arr["frequency"].to_numpy())
+    half = 0.5 * float(np.median(np.abs(np.diff(grid))))
+    low, high = grid.min(), grid.max()
+    target = np.asarray(frequency.to_numpy())
+    target = np.where((target < low) & (target >= low - half), low, target)
+    target = np.where((target > high) & (target <= high + half), high, target)
+    return arr.interp(frequency=target).assign_coords(frequency=frequency.to_numpy())
+
+
+def flux_scale(
+    solution: xr.Dataset,
+    frequency: xr.DataArray,
+    diode_counts: xr.DataArray | None = None,
+    unit: str = "Jy",
+) -> xr.DataArray:
+    """Factor converting counts to ``unit`` for each product, at ``frequency``.
+
+    Args:
+        solution (xr.Dataset): Result of :func:`scan_flux_scale` or
+            :func:`noise_diode_flux`.
+        frequency (xr.DataArray): Channel frequencies to evaluate at, in the
+            same units as the solution's.
+        diode_counts (xr.DataArray, optional): The diode signal (on - off) of
+            the observation being calibrated, to track its gain. Defaults to
+            the solution's gain.
+        unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam brightness
+            temperature using the measured beam solid angle. Defaults to "Jy".
+
+    Returns:
+        xr.DataArray: Scale (polarisation, frequency).
+    """
+    if diode_counts is None:
+        per_count = solution["jy_per_count"]
+    else:
+        counts = diode_counts.interp(frequency=solution["frequency"])
+        auto = (solution["noise_diode"] / counts).sel(polarisation=["AA", "BB"])
+        per_count = _products_scale(auto, solution["polarisation"])
+    scale = _interp_frequency(per_count, frequency)
+    if unit == "Jy":
+        return scale
+    if unit == "K":
+        frequency_unit = u.Unit(solution["frequency"].attrs.get("units", "MHz"))
+        solid_angle = _interp_frequency(solution["beam_solid_angle"], frequency)
+        # Rayleigh-Jeans main-beam brightness temperature
+        jy_to_k = (1 * u.Jy).to_value(
+            u.K,
+            equivalencies=u.brightness_temperature(
+                np.asarray(frequency.to_numpy()) * frequency_unit,
+                beam_area=np.asarray(solid_angle.to_numpy()) * u.sr,
+            ),
+        )
+        return scale * xr.DataArray(
+            jy_to_k, dims="frequency", coords={"frequency": frequency.to_numpy()}
+        )
+    msg = f"Unknown unit '{unit}', expected 'Jy' or 'K'"
+    raise ValueError(msg)
+
+
+def apply_flux_calibration(
+    astronomy: xr.Dataset,
+    solution: xr.Dataset,
+    calibrator: xr.Dataset | None = None,
+    unit: str = "Jy",
+    duty_cycle: float = 0.5,
+    diode: bool | None = None,
+) -> xr.Dataset:
+    """Flux calibrate a band's astronomy data.
+
+    Args:
+        astronomy (xr.Dataset): Astronomy dataset, in counts.
+        solution (xr.Dataset): Result of :func:`scan_flux_scale` or
+            :func:`noise_diode_flux`, for this observation's gain (see
+            :func:`transfer_flux_scale`). If it has a ``relative_gain``, each
+            integration is corrected for the dish gain at its elevation.
+        calibrator (xr.Dataset, optional): The observation's own calibrator
+            data, when the diode was on. Its diode signal tracks the gain,
+            and the diode's mean contribution is removed from the astronomy
+            data. Without it, or if its diode signal is below 10% of that at
+            calibration, the gain is assumed unchanged since calibration.
+        unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+        duty_cycle (float, optional): Fraction of time the diode is on.
+            Defaults to 0.5.
+        diode (bool, optional): Whether the diode was on during the
+            observation, overriding the file. None (the default) uses the
+            calibrator data if its diode signal is detected. False ignores
+            the calibrator data. True requires a detected diode signal.
+
+    Returns:
+        xr.Dataset: The calibrated dataset.
+
+    Raises:
+        ValueError: If ``diode`` is True and no diode signal is detected.
+    """
+    data = astronomy["data"]
+    diode_counts = None
+    if diode is True and calibrator is None:
+        msg = "diode=True but there is no calibrator data"
+        raise ValueError(msg)
+    if calibrator is not None and diode is not False:
+        diode_counts = noise_diode_counts(calibrator)
+        # Some files record calibrator data while the diode was not switching
+        own = float(np.nanmedian(diode_counts.sel(polarisation="AA").to_numpy()))
+        expected = float(
+            np.nanmedian(solution["counts"].sel(polarisation="AA").to_numpy())
+        )
+        if not own > 0.1 * expected:
+            if diode is True:
+                msg = f"diode=True but no diode signal detected ({own:.3g} counts)"
+                raise ValueError(msg)
+            logger.warning(
+                f"Noise diode not detected in the calibrator data ({own:.3g} counts, "
+                f"{expected:.3g} at calibration); using the gain from calibration"
+            )
+            diode_counts = None
+    if diode_counts is not None:
+        diode_in_data = _interp_frequency(diode_counts, astronomy["frequency"])
+        data = data - duty_cycle * diode_in_data.sel(polarisation=data["polarisation"])
+    scale = flux_scale(solution, astronomy["frequency"], diode_counts, unit=unit)
+    calibrated = data * scale.sel(polarisation=data["polarisation"])
+    if "relative_gain" in solution:
+        gain = _interp_frequency(solution["relative_gain"], astronomy["frequency"])
+        calibrated = calibrated / gain.interp(elevation=_elevation(astronomy))
+    calibrated = calibrated.astype(astronomy["data"].dtype)
+    attrs = {**astronomy["data"].attrs, "units": unit}
+    for key in ("UNIT", "unit"):
+        if key in attrs:
+            attrs[key] = unit
+    return astronomy.assign(
+        data=calibrated.transpose(*astronomy["data"].dims).assign_attrs(attrs)
+    )
+
+
+def _overlap_ratio(
+    series: dict[str, NDArray[np.float64]],
+    pointing: SkyCoord,
+    reference_series: dict[str, NDArray[np.float64]],
+    reference_pointing: SkyCoord,
+    match_radius: Quantity,
+) -> dict[str, float] | None:
+    """Median power ratio over matching pointings, or None if they don't overlap."""
+    index, separation, _ = pointing.match_to_catalog_sky(reference_pointing)
+    matched = separation < match_radius
+    # Matches piling onto a few earlier pointings (e.g. the centre of a
+    # crossing scan arm) compare different sky, so need many distinct ones
+    if np.unique(index[matched]).size < max(10, matched.sum() // 2):
+        return None
+    return {
+        pol: float(
+            np.nanmedian(series[pol][matched] / reference_series[pol][index[matched]])
+        )
+        for pol in series
+    }
+
+
+def _edge_ratio(
+    series: dict[str, NDArray[np.float64]],
+    previous_series: dict[str, NDArray[np.float64]],
+) -> dict[str, float]:
+    """Power at the start over that at the end of the previous observation."""
+    ratio = {}
+    for pol, values in series.items():
+        previous = previous_series[pol]
+        # RFI only adds power, so a low percentile resists bursts
+        start = np.nanpercentile(values[: max(1, values.size // 20)], 25)
+        end = np.nanpercentile(previous[-max(1, previous.size // 20) :], 25)
+        ratio[pol] = float(start / end)
+    return ratio
+
+
+@dataclass
+class _Earlier:
+    file: str | None
+    series: dict[str, NDArray[np.float64]]
+    pointing: SkyCoord
+    end: float
+    gain: dict[str, float]
+
+
+def system_power(
+    observations: Sequence[SDHDF],
+    threshold: float = 0.1,
+    match_radius: Quantity = 3 * u.deg,
+    lookback: int = 20,
+) -> pd.DataFrame:
+    """Power of each band of each observation, to find gain steps.
+
+    Each observation is compared with the most recent of the previous
+    ``lookback`` observations of the band that covers the same sky, such as
+    a neighbouring survey scan or a repeated track, pointing by pointing.
+    Steps already counted in between are divided out. Without any overlap,
+    the start of the observation is compared with the end of the previous
+    one, which is only reliable when they are close in time, on the sky and
+    in elevation. A step in power means the gain changed (for example the
+    attenuators were reset). Its size is the gain ratio, which
+    :func:`transfer_flux_scale` uses to carry a flux scale across it.
+
+    Args:
+        observations (Sequence[SDHDF]): Observations, e.g. one night's files.
+        threshold (float, optional): Fractional step in power taken as a gain
+            step. Defaults to 0.1.
+        match_radius (Quantity, optional): Largest separation of pointings
+            compared as the same sky. Defaults to 3 deg.
+        lookback (int, optional): How many earlier observations of the band
+            to search for overlapping sky. Defaults to 20.
+
+    Returns:
+        pd.DataFrame: One row per observation, beam and band, in time order:
+        the typical ``AA`` and ``BB`` counts (median over time of the 25th
+        percentile over channels); ``AA_step`` and ``BB_step``, the gain ratio to the previous observation of the band; ``step_method``,
+        ``"overlap"`` or ``"edges"``; ``reference``, the observation compared
+        with; ``gap_minutes`` since it ended; ``gain_step`` where a step
+        exceeds ``threshold``; and ``gain_state``, counting steps in the band.
+    """
+    bands = sorted(
+        ((obs, sb) for obs in observations for sb in obs.subbands),
+        key=lambda pair: float(pair[1].astronomy_dataset["time"].min()),
+    )
+    history: dict[tuple[str, str], list[_Earlier]] = {}
+    rows = []
+    for obs, sb in bands:
+        ds = sb.astronomy_dataset
+        data = ds["data"].isel(bin=0).where(~ds["flags"])
+        # RFI only adds power, so a low percentile over channels resists
+        # unflagged RFI in many channels
+        series = {
+            pol: np.nanpercentile(data.sel(polarisation=pol).to_numpy(), 25, axis=1)
+            for pol in ("AA", "BB")
+        }
+        pointing = _pointing(ds)
+        name = obs.filename.name if obs.filename else None
+        start = float(ds["time"].min())
+        row: dict[str, object] = {
+            "file": name,
+            "mjd": start,
+            "beam": sb.beam_label,
+            "band": sb.label,
+            "frequency": float(ds["frequency"].median()),
+            "AA": float(np.nanmedian(series["AA"])),
+            "BB": float(np.nanmedian(series["BB"])),
+        }
+        earlier = history.setdefault((sb.beam_label, sb.label), [])
+        gain = {"AA": 1.0, "BB": 1.0}
+        if earlier:
+            last = earlier[-1]
+            reference, method = last, "edges"
+            steps = _edge_ratio(series, last.series)
+            for candidate in reversed(earlier[-lookback:]):
+                ratio = _overlap_ratio(
+                    series, pointing, candidate.series, candidate.pointing, match_radius
+                )
+                if ratio is not None:
+                    reference, method = candidate, "overlap"
+                    steps = {
+                        pol: ratio[pol] * candidate.gain[pol] / last.gain[pol]
+                        for pol in ratio
+                    }
+                    break
+            gain = {pol: last.gain[pol] * steps[pol] for pol in steps}
+            row.update(
+                AA_step=steps["AA"],
+                BB_step=steps["BB"],
+                step_method=method,
+                reference=reference.file,
+                gap_minutes=(start - reference.end) * 24 * 60,
+            )
+        earlier.append(_Earlier(name, series, pointing, float(ds["time"].max()), gain))
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    for column in ("AA_step", "BB_step", "step_method", "reference", "gap_minutes"):
+        if column not in table:
+            table[column] = np.nan
+    table["gain_step"] = (table["AA_step"] - 1).abs().gt(threshold) | (
+        table["BB_step"] - 1
+    ).abs().gt(threshold)
+    table["gain_state"] = table.groupby(["beam", "band"])["gain_step"].cumsum()
+    return table.reset_index(drop=True)

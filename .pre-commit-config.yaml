@@ -54,6 +54,7 @@ repos:
           - numpy
           - pandas-stubs
           - pytest
+          - scipy
           - tomli
           - xarray
 

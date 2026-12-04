@@ -1,0 +1,65 @@
+# Normalised gain-elevation curves for the Murriyang UWL receiver, from Table 1.6
+# of the Murriyang (Parkes) user guide, as of November 2026.
+#
+# G(el) = sum c_i el^i, with el in degrees. Curves are held at their end values
+# outside the fitted elevation range. User curves use the same format.
+#
+# [[curve]]
+# frequency = "1408 MHz"
+# date = "2023-10-01"
+# elevation_range = [40, 85]
+# coefficients = [...]
+
+[[curve]]
+frequency = "3968 MHz"
+date = "2026-08-01"
+elevation_range = [37, 85]
+coefficients = [0.7165, 0.1037e-01, -0.9478e-04]
+
+[[curve]]
+frequency = "3200 MHz"
+date = "2026-08-01"
+elevation_range = [37, 85]
+coefficients = [0.8051, 0.7512e-02, -0.7240e-04]
+
+[[curve]]
+frequency = "3968 MHz"
+date = "2023-10-01"
+elevation_range = [40, 85]
+coefficients = [0.6777, 0.1174e-01, -0.1068e-03]
+
+[[curve]]
+frequency = "3200 MHz"
+date = "2023-10-01"
+elevation_range = [40, 85]
+coefficients = [0.7838, 0.8167e-02, -0.7713e-04]
+
+[[curve]]
+frequency = "1408 MHz"
+date = "2023-10-01"
+elevation_range = [40, 85]
+coefficients = [0.8967, 0.3175e-02, -0.2439e-04]
+
+[[curve]]
+frequency = "3968 MHz"
+date = "2023-03-01"
+elevation_range = [31, 82]
+coefficients = [0.8152, 0.7370e-02, -0.7348e-04]
+
+[[curve]]
+frequency = "3200 MHz"
+date = "2023-03-01"
+elevation_range = [31, 82]
+coefficients = [0.8801, 0.4955e-02, -0.5118e-04]
+
+[[curve]]
+frequency = "1408 MHz"
+date = "2023-03-01"
+elevation_range = [31, 82]
+coefficients = [0.9543, 0.1448e-02, -0.1147e-04]
+
+[[curve]]
+frequency = "3100 MHz"
+date = "2020-04-01"
+elevation_range = [33, 85]
+coefficients = [0.6501, 0.1244e-01, -0.1106e-03]
