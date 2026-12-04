@@ -229,6 +229,6 @@ def test_position_resolved_with_sesame(monkeypatch: pytest.MonkeyPatch) -> None:
         return position
 
     monkeypatch.setattr(SkyCoord, "from_name", from_name)
-    sky = SkyModel.from_toml('[[source]]\nname = "PKS 0043-424"\n')
-    assert names == ["PKS 0043-424"]
-    assert sky.source("PKS 0043-424").position.separation(position).arcsec < 1e-6
+    sky = SkyModel.from_toml('[[source]]\nname = "Test source"\n')
+    assert names == ["Test source"]
+    assert sky.source("Test source").position.separation(position).arcsec < 1e-6

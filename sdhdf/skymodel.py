@@ -8,6 +8,7 @@ saved and reused offline.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import sys
 import urllib.parse
@@ -94,6 +95,12 @@ class PolarisationModel:
         return (self.angle + rotation).to(u.deg)
 
 
+@functools.cache
+def _resolve_name(name: str) -> SkyCoord:
+    """Position of a named source from Sesame, looked up once per session."""
+    return SkyCoord.from_name(name)
+
+
 def _normalise_name(name: str) -> str:
     return name.lower().replace(" ", "").removeprefix("pks")
 
@@ -175,7 +182,7 @@ class Source:
         if "ra" in entry:
             position = SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg))
         else:
-            position = SkyCoord.from_name(entry["name"])
+            position = _resolve_name(entry["name"])
         return cls(
             name=entry["name"],
             position=position,

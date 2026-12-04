@@ -23,8 +23,6 @@
 [[source]]
 name = "PKS 1934-638"
 aliases = ["1934-638", "J1939-6342"]
-ra = "19:39:25.026"
-dec = "-63:42:45.63"
 
 [[source.flux]]
 reference_frequency = "1 MHz"
