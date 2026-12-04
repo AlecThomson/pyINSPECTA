@@ -1,8 +1,6 @@
 [[source]]
 name = "PKS 0407-658"
 aliases = ["0407-658", "0407"]
-ra = "4:08:20.380"
-dec = "-65:45:09.08"
 
 [[source.flux]]
 reference_frequency = "1.0 GHz"
@@ -13,8 +11,6 @@ reference = "ATCA calibrator database (16cm)"
 [[source]]
 name = "PKS 0043-424"
 aliases = ["0043-424", "0043"]
-ra = "0:46:17.750"
-dec = "-42:07:51.50"
 
 [source.polarisation]
 reference_frequency = "943.5 MHz"

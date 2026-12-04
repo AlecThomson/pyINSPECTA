@@ -218,3 +218,17 @@ def test_query_vizier_parses_tsv(monkeypatch):
     )
     assert rows["Name"].tolist() == ["RACS_1", "RACS_2"]
     assert rows["FTotI"].tolist() == [1.5, 2.5]
+
+
+def test_position_resolved_with_sesame(monkeypatch: pytest.MonkeyPatch) -> None:
+    position = SkyCoord(11.574 * u.deg, -42.131 * u.deg)
+    names = []
+
+    def from_name(name: str) -> SkyCoord:
+        names.append(name)
+        return position
+
+    monkeypatch.setattr(SkyCoord, "from_name", from_name)
+    sky = SkyModel.from_toml('[[source]]\nname = "PKS 0043-424"\n')
+    assert names == ["PKS 0043-424"]
+    assert sky.source("PKS 0043-424").position.separation(position).arcsec < 1e-6

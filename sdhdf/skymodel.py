@@ -144,7 +144,10 @@ class Source:
 
     @classmethod
     def from_dict(cls, entry: dict[str, Any]) -> Source:
-        """Read one ``[[source]]`` entry of a sky model file."""
+        """Read one ``[[source]]`` entry of a sky model file.
+
+        Without ``ra`` and ``dec`` the position is resolved from the name with Sesame.
+        """
         flux = []
         for model in entry.get("flux", []):
             log = "log_coefficients" in model
@@ -169,9 +172,13 @@ class Source:
                 rotation_measure=None if rm is None else u.Quantity(rm),
                 reference=pol.get("reference", ""),
             )
+        if "ra" in entry:
+            position = SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg))
+        else:
+            position = SkyCoord.from_name(entry["name"])
         return cls(
             name=entry["name"],
-            position=SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg)),
+            position=position,
             flux=tuple(flux),
             polarisation=polarisation,
             aliases=tuple(entry.get("aliases", [])),

@@ -3,7 +3,7 @@
 # [[source]]
 # name = "PKS 1934-638"
 # aliases = ["1934-638"]             # other names it is looked up by
-# ra = "19:39:25.026"                # hours
+# ra = "19:39:25.026"                # hours; leave out ra and dec to resolve the name with Sesame
 # dec = "-63:42:45.63"               # degrees
 #
 # [[source.flux]]                    # any number of epochs
