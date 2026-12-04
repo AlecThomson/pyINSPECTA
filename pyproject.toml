@@ -41,6 +41,7 @@ dependencies = [
     "xarray >=2022",
     "matplotlib >=3.5",
     "dask",
+    "scipy >=1.8",
     "tomli >=1.1; python_version < '3.11'",
 ]
 
