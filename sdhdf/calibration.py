@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -796,56 +797,69 @@ def apply_flux_calibration(
     )
 
 
-def _power_step(
+def _overlap_ratio(
     series: dict[str, NDArray[np.float64]],
     pointing: SkyCoord,
-    previous_series: dict[str, NDArray[np.float64]],
-    previous_pointing: SkyCoord,
+    reference_series: dict[str, NDArray[np.float64]],
+    reference_pointing: SkyCoord,
     match_radius: Quantity,
-) -> tuple[dict[str, float], str]:
-    """Power ratio to the previous observation, on matching sky where possible."""
-    index, separation, _ = pointing.match_to_catalog_sky(previous_pointing)
+) -> dict[str, float] | None:
+    """Median power ratio over matching pointings, or None if they don't overlap."""
+    index, separation, _ = pointing.match_to_catalog_sky(reference_pointing)
     matched = separation < match_radius
     # Matches piling onto a few earlier pointings (e.g. the centre of a
     # crossing scan arm) compare different sky, so need many distinct ones
-    if np.unique(index[matched]).size >= max(10, matched.sum() // 2):
-        steps = {
-            pol: float(
-                np.nanmedian(
-                    series[pol][matched] / previous_series[pol][index[matched]]
-                )
-            )
-            for pol in series
-        }
-        return steps, "overlap"
-    # RFI only adds power, so a low percentile resists bursts
-    start = max(1, len(pointing) // 20)
-    end = max(1, len(previous_pointing) // 20)
-    steps = {
+    if np.unique(index[matched]).size < max(10, matched.sum() // 2):
+        return None
+    return {
         pol: float(
-            np.nanpercentile(series[pol][:start], 25)
-            / np.nanpercentile(previous_series[pol][-end:], 25)
+            np.nanmedian(series[pol][matched] / reference_series[pol][index[matched]])
         )
         for pol in series
     }
-    return steps, "edges"
+
+
+def _edge_ratio(
+    series: dict[str, NDArray[np.float64]],
+    previous_series: dict[str, NDArray[np.float64]],
+) -> dict[str, float]:
+    """Power at the start over that at the end of the previous observation."""
+    ratio = {}
+    for pol, values in series.items():
+        previous = previous_series[pol]
+        # RFI only adds power, so a low percentile resists bursts
+        start = np.nanpercentile(values[: max(1, values.size // 20)], 25)
+        end = np.nanpercentile(previous[-max(1, previous.size // 20) :], 25)
+        ratio[pol] = float(start / end)
+    return ratio
+
+
+@dataclass
+class _Earlier:
+    file: str | None
+    series: dict[str, NDArray[np.float64]]
+    pointing: SkyCoord
+    end: float
+    gain: dict[str, float]
 
 
 def system_power(
     observations: Sequence[SDHDF],
     threshold: float = 0.1,
     match_radius: Quantity = 3 * u.deg,
+    lookback: int = 20,
 ) -> pd.DataFrame:
     """Power of each band of each observation, to find gain steps.
 
-    Each observation is compared with the previous one of the same band.
-    Where they cover the same sky, such as neighbouring survey scans, the
-    power is compared pointing by pointing. Otherwise the start of one is
-    compared with the end of the previous one, which is only reliable when
-    they are close in time and on the sky. A step in power means the gain
-    changed (for example the attenuators were reset). Its size is the gain
-    ratio, which :func:`transfer_flux_scale` uses to carry a flux scale
-    across it.
+    Each observation is compared with the most recent of the previous
+    ``lookback`` observations of the band that covers the same sky, such as
+    a neighbouring survey scan or a repeated track, pointing by pointing.
+    Steps already counted in between are divided out. Without any overlap,
+    the start of the observation is compared with the end of the previous
+    one, which is only reliable when they are close in time, on the sky and
+    in elevation. A step in power means the gain changed (for example the
+    attenuators were reset). Its size is the gain ratio, which
+    :func:`transfer_flux_scale` uses to carry a flux scale across it.
 
     Args:
         observations (Sequence[SDHDF]): Observations, e.g. one night's files.
@@ -853,35 +867,37 @@ def system_power(
             step. Defaults to 0.1.
         match_radius (Quantity, optional): Largest separation of pointings
             compared as the same sky. Defaults to 3 deg.
+        lookback (int, optional): How many earlier observations of the band
+            to search for overlapping sky. Defaults to 20.
 
     Returns:
         pd.DataFrame: One row per observation, beam and band, in time order:
-        the median ``AA`` and ``BB`` counts; ``AA_step`` and ``BB_step``, the
-        power ratio to the previous observation of the band;
-        ``step_method``, ``"overlap"`` or ``"edges"``; ``gap_minutes``
-        between them; ``gain_step`` where a step exceeds ``threshold``; and
-        ``gain_state``, counting steps in the band.
+        the typical ``AA`` and ``BB`` counts (median over time of the 25th
+        percentile over channels); ``AA_step`` and ``BB_step``, the gain ratio to the previous observation of the band; ``step_method``,
+        ``"overlap"`` or ``"edges"``; ``reference``, the observation compared
+        with; ``gap_minutes`` since it ended; ``gain_step`` where a step
+        exceeds ``threshold``; and ``gain_state``, counting steps in the band.
     """
     bands = sorted(
         ((obs, sb) for obs in observations for sb in obs.subbands),
         key=lambda pair: float(pair[1].astronomy_dataset["time"].min()),
     )
-    previous: dict[
-        tuple[str, str], tuple[dict[str, NDArray[np.float64]], SkyCoord, float]
-    ] = {}
+    history: dict[tuple[str, str], list[_Earlier]] = {}
     rows = []
     for obs, sb in bands:
         ds = sb.astronomy_dataset
         data = ds["data"].isel(bin=0).where(~ds["flags"])
+        # RFI only adds power, so a low percentile over channels resists
+        # unflagged RFI in many channels
         series = {
-            pol: np.nanmedian(data.sel(polarisation=pol).to_numpy(), axis=1)
+            pol: np.nanpercentile(data.sel(polarisation=pol).to_numpy(), 25, axis=1)
             for pol in ("AA", "BB")
         }
         pointing = _pointing(ds)
-        key = (sb.beam_label, sb.label)
+        name = obs.filename.name if obs.filename else None
         start = float(ds["time"].min())
         row: dict[str, object] = {
-            "file": obs.filename.name if obs.filename else None,
+            "file": name,
             "mjd": start,
             "beam": sb.beam_label,
             "band": sb.label,
@@ -889,21 +905,35 @@ def system_power(
             "AA": float(np.nanmedian(series["AA"])),
             "BB": float(np.nanmedian(series["BB"])),
         }
-        if key in previous:
-            previous_series, previous_pointing, previous_end = previous[key]
-            steps, method = _power_step(
-                series, pointing, previous_series, previous_pointing, match_radius
-            )
+        earlier = history.setdefault((sb.beam_label, sb.label), [])
+        gain = {"AA": 1.0, "BB": 1.0}
+        if earlier:
+            last = earlier[-1]
+            reference, method = last, "edges"
+            steps = _edge_ratio(series, last.series)
+            for candidate in reversed(earlier[-lookback:]):
+                ratio = _overlap_ratio(
+                    series, pointing, candidate.series, candidate.pointing, match_radius
+                )
+                if ratio is not None:
+                    reference, method = candidate, "overlap"
+                    steps = {
+                        pol: ratio[pol] * candidate.gain[pol] / last.gain[pol]
+                        for pol in ratio
+                    }
+                    break
+            gain = {pol: last.gain[pol] * steps[pol] for pol in steps}
             row.update(
                 AA_step=steps["AA"],
                 BB_step=steps["BB"],
                 step_method=method,
-                gap_minutes=(start - previous_end) * 24 * 60,
+                reference=reference.file,
+                gap_minutes=(start - reference.end) * 24 * 60,
             )
-        previous[key] = (series, pointing, float(ds["time"].max()))
+        earlier.append(_Earlier(name, series, pointing, float(ds["time"].max()), gain))
         rows.append(row)
     table = pd.DataFrame(rows)
-    for column in ("AA_step", "BB_step", "step_method", "gap_minutes"):
+    for column in ("AA_step", "BB_step", "step_method", "reference", "gap_minutes"):
         if column not in table:
             table[column] = np.nan
     table["gain_step"] = (table["AA_step"] - 1).abs().gt(threshold) | (

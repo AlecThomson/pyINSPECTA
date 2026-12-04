@@ -309,8 +309,8 @@ def test_diode_override():
         calibration.apply_flux_calibration(_target(), _solution(), diode=True)
 
 
-def _observation(name, start, gain, direction=(1.0, 0.0), gradient=0.0):
-    ds = make_scan(direction)
+def _observation(name, start, gain, direction=(1.0, 0.0), gradient=0.0, across=0.0):
+    ds = make_scan(direction, across=across)
     along = np.linspace(-60, 60, ds.sizes["time"])[:, None, None, None]
     data = (ds["data"] + gradient * (along + 60)) * gain / 100
     ds = ds.assign(data=data).assign_coords(
@@ -346,6 +346,20 @@ def test_system_power_ignores_sky_along_repeated_sweeps():
     table = calibration.system_power(observations)
     assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
     assert not table["gain_step"].any()
+
+
+def test_system_power_looks_back_for_overlap():
+    # b is elsewhere on brighter sky; c is back over a's sky at half the gain
+    observations = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 130.0, across=600.0),
+        _observation("c", 61061.02, 50.0),
+    ]
+    table = calibration.system_power(observations)
+    assert table["step_method"].tolist()[1:] == ["edges", "overlap"]
+    assert table["reference"].iloc[2] == "a"
+    total = table["AA_step"].iloc[1] * table["AA_step"].iloc[2]
+    assert total == pytest.approx(0.5, rel=1e-2)
 
 
 def test_system_power_crossing_arms_use_edges():
