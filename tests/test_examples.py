@@ -27,6 +27,9 @@ example_notebooks = list(EXAMPLES_DIR.glob("*.ipynb"))
 @pytest.mark.parametrize("notebook", example_notebooks, ids=lambda nb: nb.name)
 def test_example_notebook(notebook: Path, tmpdir, monkeypatch):
     """Run Jupyter notebook and ensure it executes without errors."""
+    if notebook.name == "pegasus.ipynb":
+        pytest.importorskip("rm_lite")
+        pytest.importorskip("spinifex")
     # Notebooks read their data relative to their own directory, as in the docs
     monkeypatch.chdir(notebook.parent)
 

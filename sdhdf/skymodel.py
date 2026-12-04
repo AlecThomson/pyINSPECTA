@@ -8,6 +8,7 @@ saved and reused offline.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import sys
 import urllib.parse
@@ -21,7 +22,7 @@ from typing import Any
 import astropy.units as u
 import numpy as np
 import pandas as pd
-from astropy.constants import c as speed_of_light
+from astropy.constants import c as speed_of_light  # ty: ignore[missing-module-member]
 from astropy.coordinates import SkyCoord
 from astropy.units import Quantity
 
@@ -94,6 +95,12 @@ class PolarisationModel:
         return (self.angle + rotation).to(u.deg)
 
 
+@functools.cache
+def _resolve_name(name: str) -> SkyCoord:
+    """Position of a named source from Sesame, looked up once per session."""
+    return SkyCoord.from_name(name)
+
+
 def _normalise_name(name: str) -> str:
     return name.lower().replace(" ", "").removeprefix("pks")
 
@@ -144,7 +151,10 @@ class Source:
 
     @classmethod
     def from_dict(cls, entry: dict[str, Any]) -> Source:
-        """Read one ``[[source]]`` entry of a sky model file."""
+        """Read one ``[[source]]`` entry of a sky model file.
+
+        Without ``ra`` and ``dec`` the position is resolved from the name with Sesame.
+        """
         flux = []
         for model in entry.get("flux", []):
             log = "log_coefficients" in model
@@ -169,9 +179,13 @@ class Source:
                 rotation_measure=None if rm is None else u.Quantity(rm),
                 reference=pol.get("reference", ""),
             )
+        if "ra" in entry:
+            position = SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg))
+        else:
+            position = _resolve_name(entry["name"])
         return cls(
             name=entry["name"],
-            position=SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg)),
+            position=position,
             flux=tuple(flux),
             polarisation=polarisation,
             aliases=tuple(entry.get("aliases", [])),
@@ -369,7 +383,7 @@ def query_vizier(
     return rows
 
 
-def beam_polarisation(
+def integrate_beam_polarisation(
     components: pd.DataFrame,
     beam_fwhm: Quantity,
     reference_frequency: Quantity,
@@ -444,7 +458,7 @@ def fetch_spice_racs_polarisation(
             Defaults to 943.5 MHz, the SPICE-RACS DR2 centre frequency.
         server (str, optional): VizieR server or mirror.
         table (str, optional): VizieR table. Defaults to SPICE-RACS DR2.
-        min_snr (float, optional): See :func:`beam_polarisation`.
+        min_snr (float, optional): See :func:`integrate_beam_polarisation`.
 
     Returns:
         PolarisationModel: The summed polarisation.
@@ -454,7 +468,7 @@ def fetch_spice_racs_polarisation(
     if components.empty:
         msg = f"No {table} components within {2 * beam_fwhm} of {position}"
         raise ValueError(msg)
-    return beam_polarisation(
+    return integrate_beam_polarisation(
         components,
         beam_fwhm,
         reference_frequency,

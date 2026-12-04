@@ -72,7 +72,7 @@ def test_flags_are_never_cleared(band):
 def test_box_filter_covers_all_channels():
     spectrum = np.ones(1050)
     spectrum[-3] = 1e6  # in the remainder that used to be skipped
-    mask = flagging.box_filter(spectrum, sigma=3, n_windows=100)
+    mask = flagging.apply_box_filter(spectrum, sigma=3, n_windows=100)
     assert mask[-3]
     assert mask.sum() == 1
 
@@ -80,7 +80,7 @@ def test_box_filter_covers_all_channels():
 def test_box_filter_more_windows_than_channels():
     spectrum = np.ones(10)
     spectrum[5] = 100
-    assert flagging.box_filter(spectrum, n_windows=100).shape == (10,)
+    assert flagging.apply_box_filter(spectrum, n_windows=100).shape == (10,)
 
 
 def test_sigma_clip_finds_spike(band):

@@ -431,8 +431,9 @@ def write_sdhdf(
             write_beam(h5, beam, pending)
         # Local threads: open h5py files can't be sent to other processes
         with ProgressBar() if progress and pending else nullcontext():
+            # dask has two Array classes, which ty can't match
             da.store(
-                [source for source, _ in pending],
+                [source for source, _ in pending],  # ty: ignore[invalid-argument-type]
                 [target for _, target in pending],
                 lock=True,
                 scheduler="threads",

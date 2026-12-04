@@ -13,19 +13,20 @@ from test_calibration import FREQUENCY as FREQUENCY_CAL
 from test_calibration import SOURCE, make_cold_sky, make_scan
 
 from sdhdf import SDHDF
-from sdhdf.calibration import noise_diode_flux
+from sdhdf.calibration import measure_noise_diode_flux
 from sdhdf.polarisation import (
-    angle_offsets,
+    add_polarisation_calibration,
+    compute_ionospheric_rotation_measure,
+    convert_to_stokes,
     fit_rotation_measure,
-    instrumental_polarisation,
-    ionospheric_rotation_measure,
+    measure_angle_offsets,
+    measure_leakage,
+    measure_source_stokes,
+    measure_xy_phase,
     remove_faraday_rotation,
-    source_stokes,
-    stokes_parameters,
-    xy_phase,
 )
 from sdhdf.sdhdf import Beam, SubBand
-from sdhdf.skymodel import PolarisationModel, Source
+from sdhdf.skymodel import PolarisationModel, SkyModel, Source
 from sdhdf.writer import band_parameters_row
 
 FREQUENCY = np.array([1400.0, 1401.0, 1402.0])
@@ -64,7 +65,9 @@ def _diode(phase):
 
 
 def _stokes(ds, phase=0.0, feed_angle=45 * u.deg):
-    result = stokes_parameters(ds, xy_phase(_diode(phase), ds["frequency"]), feed_angle)
+    result = convert_to_stokes(
+        ds, measure_xy_phase(_diode(phase), ds["frequency"]), feed_angle
+    )
     return {
         p: result["data"].sel(polarisation=p).isel(bin=0, frequency=0).to_numpy()
         for p in "IQUV"
@@ -115,7 +118,7 @@ def test_written_polarisation_type():
     ds = _feed_data(1.0, 1.0, 0j, [0.0])
     original = {"POLARISATION_TYPE": "AA,BB,CR,CI"}
     assert band_parameters_row("b", ds, original)["POLARISATION_TYPE"] == "AA,BB,CR,CI"
-    stokes = stokes_parameters(ds, xy_phase(_diode(0.0), ds["frequency"]))
+    stokes = convert_to_stokes(ds, measure_xy_phase(_diode(0.0), ds["frequency"]))
     assert band_parameters_row("b", stokes, original)["POLARISATION_TYPE"] == "IQUV"
 
 
@@ -163,7 +166,7 @@ def fake_spinifex(monkeypatch):
         return SimpleNamespace(rm=np.full(n, -2.0), rm_error=np.full(n, 0.1))
 
     get_rm = ModuleType("spinifex.get_rm")
-    get_rm.get_rm_from_altaz = fake_get_rm_from_altaz
+    get_rm.__dict__["get_rm_from_altaz"] = fake_get_rm_from_altaz
     monkeypatch.setitem(sys.modules, "spinifex", ModuleType("spinifex"))
     monkeypatch.setitem(sys.modules, "spinifex.get_rm", get_rm)
     return calls
@@ -171,7 +174,7 @@ def fake_spinifex(monkeypatch):
 
 def test_ionospheric_rotation_measure(fake_spinifex):
     ds = _stokes_data(0.0, 0.0, [60000.0, 60000.01], np.array([1400.0]))
-    rm = ionospheric_rotation_measure(ds, PARKES, prefix="cod")
+    rm = compute_ionospheric_rotation_measure(ds, PARKES, prefix="cod")
     np.testing.assert_allclose(rm, -2.0)
     assert rm.attrs["rotation_measure_error"] == pytest.approx(0.1)
     assert fake_spinifex["model"] == "ionex"
@@ -183,7 +186,7 @@ def test_ionospheric_rotation_measure_needs_spinifex(monkeypatch):
     monkeypatch.setitem(sys.modules, "spinifex.get_rm", None)
     ds = _stokes_data(0.0, 0.0, [60000.0], np.array([1400.0]))
     with pytest.raises(ImportError, match="sdhdf\\[ionosphere\\]"):
-        ionospheric_rotation_measure(ds, PARKES)
+        compute_ionospheric_rotation_measure(ds, PARKES)
 
 
 def test_correct_ionosphere_sdhdf(fake_spinifex):
@@ -218,8 +221,8 @@ def test_leakage_is_removed_in_the_feed_frame():
             coords={"polarisation": ["Q", "U", "V"], "frequency": FREQUENCY},
         )
         ds = _feed_data(aa, bb, cross, [q])
-        result = stokes_parameters(
-            ds, xy_phase(_diode(0.0), ds["frequency"]), leakage=leakage
+        result = convert_to_stokes(
+            ds, measure_xy_phase(_diode(0.0), ds["frequency"]), leakage=leakage
         )
         for p in "IQUV":
             stokes[p].append(float(result["data"].sel(polarisation=p)[0, 0, 0]))
@@ -255,7 +258,7 @@ def test_instrumental_polarisation_round_trip():
     measured = _source_stokes(
         np.full(3, sky.real), np.full(3, sky.imag), np.full(3, 0.01), q
     )
-    leakage = instrumental_polarisation(measured)
+    leakage = measure_leakage(measured)
     np.testing.assert_allclose(leakage.sel(polarisation="Q"), leak.real)
     np.testing.assert_allclose(leakage.sel(polarisation="U"), leak.imag)
     np.testing.assert_allclose(leakage.sel(polarisation="V"), 0.01)
@@ -296,12 +299,12 @@ def test_fit_rotation_measure_needs_rm_lite(monkeypatch):
         fit_rotation_measure(stokes, 1400 * u.MHz)
 
 
-def test_angle_offsets():
+def test_angle_offsets(fake_spinifex, monkeypatch):
     pytest.importorskip("rm_lite")
     # Two sources with known polarisation, measured with a 4 deg angle error
     # and a -2 rad/m2 ionosphere
     frequency = np.linspace(704.0, 4032.0, 800)
-    measurements = []
+    measurements, sources = [], []
     for name, rm, angle in (("a", 10.0, -30.0), ("b", -50.0, 70.0)):
         source = Source(
             name,
@@ -317,13 +320,27 @@ def test_angle_offsets():
         stokes = _source_stokes(
             linear.real, linear.imag, np.zeros_like(q), 0.0, frequency
         )
-        measurements.append((source, stokes))
-    table = angle_offsets(measurements, [-2.0, -2.0])
+        sources.append(source)
+        measurements.append(
+            stokes.assign_attrs(
+                source=name, telescope="Parkes", azimuth=10.0, elevation=40.0
+            )
+        )
+    sky = SkyModel(tuple(sources))
+    table = measure_angle_offsets(measurements, sky, [-2.0, -2.0])
     np.testing.assert_allclose(table["offset"], 4.0, atol=0.2)
     np.testing.assert_allclose(table["rotation_measure"], [10.0, -50.0], atol=0.05)
-    no_model = Source("c", SkyCoord(0, 0, unit="deg"))
+
+    # Without ionospheric rotation measures they come from spinifex
+    monkeypatch.setattr(EarthLocation, "of_site", lambda _name: PARKES)
+    computed = measure_angle_offsets(measurements, sky, output_directory="maps")
+    np.testing.assert_allclose(computed["offset"], table["offset"])
+    np.testing.assert_allclose(computed["ionospheric_rotation_measure"], -2.0)
+    assert fake_spinifex["output_directory"] == "maps"
+
+    no_model = SkyModel((Source("a", SkyCoord(0, 0, unit="deg")),))
     with pytest.raises(ValueError, match="No polarisation model"):
-        angle_offsets([(no_model, measurements[0][1])])
+        measure_angle_offsets(measurements[:1], no_model, [0.0])
 
 
 def _arm(direction, seed, cross):
@@ -347,7 +364,7 @@ def test_source_stokes_measures_leakage():
         band = SubBand("band_0", "beam_0", _arm(direction, seed, cross=0.01))
         return SDHDF(metadata, [Beam("beam_0", [band])])
 
-    solution = noise_diode_flux(
+    solution = measure_noise_diode_flux(
         make_scan((1.0, 0.0)),
         make_scan((0.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
@@ -356,16 +373,42 @@ def test_source_stokes_measures_leakage():
     )
     solutions = {("beam_0", "band_0"): solution}
     first, second = observation((1.0, 0.0), 1), observation((0.0, 1.0), 2)
-    stokes = source_stokes(first, second, SOURCE, solutions)
+    stokes = measure_source_stokes(first, second, solutions, SOURCE)
+    # The source is found from the scan position
+    found = measure_source_stokes(first, second, solutions, sky=SkyModel((SOURCE,)))
+    assert found.attrs["source"] == SOURCE.name
     flux = SOURCE.flux_density(FREQUENCY_CAL * u.MHz).to_value(u.Jy)
     total = stokes["stokes"].sel(polarisation="I")
     np.testing.assert_allclose(total, flux, rtol=0.01)
     assert stokes.attrs["parallactic_angle"] == pytest.approx(30.0)
 
-    leakage = instrumental_polarisation(stokes)
+    leakage = measure_leakage(stokes)
     np.testing.assert_allclose(leakage.sel(polarisation="U"), 0.01, atol=5e-4)
     np.testing.assert_allclose(leakage.sel(polarisation=["Q", "V"]), 0.0, atol=5e-4)
 
-    corrected = source_stokes(first, second, SOURCE, solutions, leakage=leakage)
+    corrected = measure_source_stokes(first, second, solutions, SOURCE, leakage=leakage)
     linear = corrected["stokes"].sel(polarisation=["Q", "U", "V"])
     np.testing.assert_allclose(linear, 0.0, atol=1e-3 * flux.max())
+
+    # Stored in the solutions, the leakage and angle offset are applied by default
+    stored = add_polarisation_calibration(solutions, leakage, 10 * u.deg)
+    calibrated = first.calibrate(solutions)
+    default = calibrated.to_stokes(stored)
+    given = calibrated.to_stokes(solutions, leakage=leakage, angle_offset=10 * u.deg)
+    # The stored leakage is on the solution's coarser channels
+    np.testing.assert_allclose(
+        default["beam_0"]["band_0"].astronomy_dataset["data"],
+        given["beam_0"]["band_0"].astronomy_dataset["data"],
+        atol=0.02,
+    )
+
+
+@pytest.mark.parametrize("rotation_measure", [0.0, 0.5, 1.0])
+def test_fit_small_rotation_measure(rotation_measure):
+    pytest.importorskip("rm_lite")
+    frequency = np.linspace(704.0, 1728.0, 256)
+    q, uu = _polarised(rotation_measure, 30.0, 0.1, 943.5, frequency)
+    stokes = _source_stokes(q, uu, np.zeros_like(q), 0.0, frequency)
+    fit = fit_rotation_measure(stokes, 943.5 * u.MHz)
+    assert fit["rotation_measure"] == pytest.approx(rotation_measure, abs=0.02)
+    assert fit["angle"] == pytest.approx(30.0, abs=0.2)
