@@ -60,6 +60,7 @@ def stokes_parameters(
     astronomy: xr.Dataset,
     phase: xr.DataArray,
     feed_angle: Quantity = 45 * u.deg,
+    leakage: xr.DataArray | None = None,
 ) -> xr.Dataset:
     """Convert flux-calibrated AA, BB, CR and CI to IAU Stokes I, Q, U and V.
 
@@ -77,6 +78,9 @@ def stokes_parameters(
         phase (xr.DataArray): Instrumental phase from :func:`xy_phase`.
         feed_angle (Quantity, optional): Position angle of receptor A from
             the vertical, north through east. Defaults to 45 deg.
+        leakage (xr.DataArray, optional): Instrumental polarisation from
+            :func:`instrumental_polarisation`, removed in the feed frame
+            before rotating onto the sky.
 
     Returns:
         xr.Dataset: The dataset with ``data`` in I, Q, U and V.
@@ -100,11 +104,19 @@ def stokes_parameters(
     )
     cross = (cr + 1j * ci) * np.exp(-1j * phase)
     feed_linear = (aa - bb) + 2j * cross.real
+    circular = 2 * cross.imag
+    if leakage is not None:
+        leak = interp_frequency(leakage, data["frequency"])
+        feed_linear = feed_linear - (
+            leak.sel(polarisation="Q", drop=True)
+            + 1j * leak.sel(polarisation="U", drop=True)
+        ) * (aa + bb)
+        circular = circular - leak.sel(polarisation="V", drop=True) * (aa + bb)
     angle = np.deg2rad(astronomy["PARALLACTIC_ANGLE"]) + feed_angle.to_value(u.rad)
     # A mirror image of the feed frame, rotated onto the sky
     sky_linear = np.conj(feed_linear) * np.exp(2j * angle)
     stokes = xr.concat(
-        [aa + bb, sky_linear.real, sky_linear.imag, 2 * cross.imag],
+        [aa + bb, sky_linear.real, sky_linear.imag, circular],
         dim=xr.DataArray(["I", "Q", "U", "V"], dims="polarisation"),
     )
     stokes = stokes.transpose(*data.dims).astype(data.dtype).assign_attrs(data.attrs)
@@ -211,6 +223,7 @@ def source_stokes(
     solutions: Mapping[tuple[str, str], xr.Dataset],
     feed_angle: Quantity = 45 * u.deg,
     diode: bool | None = None,
+    leakage: xr.DataArray | None = None,
 ) -> xr.Dataset:
     """IAU Stokes spectrum of a source from the two arms of a cross scan.
 
@@ -226,12 +239,13 @@ def source_stokes(
             with the diode ``counts``.
         feed_angle (Quantity, optional): See :func:`stokes_parameters`.
         diode (bool, optional): Override whether the diode was on.
+        leakage (xr.DataArray, optional): See :func:`stokes_parameters`.
 
     Returns:
         xr.Dataset: ``stokes`` (polarisation, frequency) in Jy and its
         ``stokes_error`` (polarisation, frequency), for every band of the
         first beam, with the source name, ``mjd``, ``parallactic_angle``,
-        ``azimuth`` and ``elevation`` (deg) in the attributes.
+        ``azimuth``, ``elevation`` and ``feed_angle`` (deg) in the attributes.
     """
     bands = []
     for band in first.beams[0].subbands:
@@ -263,7 +277,9 @@ def source_stokes(
             },
             coords={"PARALLACTIC_ANGLE": ("time", [parallactic])},
         )
-        stokes = stokes_parameters(peaks.rename(peak="data"), phase, feed_angle)
+        stokes = stokes_parameters(
+            peaks.rename(peak="data"), phase, feed_angle, leakage
+        )
         # Each Stokes parameter is a sum of two products, so its error is
         # about sqrt(2) times theirs.
         error = np.sqrt(2) * peaks["peak_error"].median("polarisation")
@@ -287,7 +303,45 @@ def source_stokes(
             parallactic_angle=parallactic,
             azimuth=float(first_data["AZIMUTH_ANGLE"].mean()),
             elevation=float(first_data["ELEVATION_ANGLE"].mean()),
+            feed_angle=feed_angle.to_value(u.deg),
         )
+    )
+
+
+def instrumental_polarisation(stokes: xr.Dataset) -> xr.DataArray:
+    """Instrumental polarisation in the feed frame, from an unpolarised source.
+
+    The leakage is fixed to the feed, so it is measured there: the source's
+    Stokes parameters are rotated back by the parallactic and feed angles and
+    divided by Stokes I. Pass the result as ``leakage`` to
+    :func:`stokes_parameters`, :func:`source_stokes` or ``to_stokes``. It
+    should come from the same session as the data it corrects.
+
+    Args:
+        stokes (xr.Dataset): :func:`source_stokes` of an unpolarised source,
+            without a leakage correction.
+
+    Returns:
+        xr.DataArray: Fractional Q, U and V in the feed frame (polarisation,
+        frequency).
+    """
+    data = stokes["stokes"]
+    total = data.sel(polarisation="I", drop=True)
+    angle = np.deg2rad(stokes.attrs["parallactic_angle"] + stokes.attrs["feed_angle"])
+    sky_linear = data.sel(polarisation="Q", drop=True) + 1j * data.sel(
+        polarisation="U", drop=True
+    )
+    feed_linear = np.conj(sky_linear * np.exp(-2j * angle)) / total
+    leakage: xr.DataArray = xr.concat(
+        [
+            feed_linear.real,
+            feed_linear.imag,
+            data.sel(polarisation="V", drop=True) / total,
+        ],
+        dim=xr.DataArray(["Q", "U", "V"], dims="polarisation"),
+    )
+    return leakage.transpose("polarisation", "frequency").assign_attrs(
+        source=stokes.attrs.get("source", ""), mjd=stokes.attrs.get("mjd")
     )
 
 

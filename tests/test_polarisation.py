@@ -7,17 +7,21 @@ import astropy.units as u
 import numpy as np
 import pytest
 import xarray as xr
-from astropy.coordinates import EarthLocation
+from astropy.coordinates import EarthLocation, SkyCoord
 from conftest import data_path
 
 from sdhdf import SDHDF
 from sdhdf.polarisation import (
+    angle_offsets,
+    fit_rotation_measure,
+    instrumental_polarisation,
     ionospheric_rotation_measure,
     remove_faraday_rotation,
     stokes_parameters,
     xy_phase,
 )
 from sdhdf.sdhdf import Beam, SubBand
+from sdhdf.skymodel import PolarisationModel, Source
 from sdhdf.writer import band_parameters_row
 
 FREQUENCY = np.array([1400.0, 1401.0, 1402.0])
@@ -194,3 +198,107 @@ def test_correct_ionosphere_sdhdf(fake_spinifex):
     last = corrected.history.iloc[-1].to_numpy().astype(str)
     assert "sdhdf.correct_ionosphere" in last
     assert fake_spinifex["model"] == "ionex"
+
+
+def test_leakage_is_removed_in_the_feed_frame():
+    # An unpolarised source with 2% leakage into feed Q+iU and 1% into V, seen
+    # at several parallactic angles
+    leak = 0.02 * np.exp(1j * 0.4)
+    stokes = {p: [] for p in "IQUV"}
+    for q in (-60.0, 0.0, 45.0):
+        aa, bb = (1 + leak.real) / 2, (1 - leak.real) / 2
+        cross = 0.5 * (leak.imag + 1j * 0.01)
+        leakage = xr.DataArray(
+            [[leak.real] * 3, [leak.imag] * 3, [0.01] * 3],
+            dims=("polarisation", "frequency"),
+            coords={"polarisation": ["Q", "U", "V"], "frequency": FREQUENCY},
+        )
+        ds = _feed_data(aa, bb, cross, [q])
+        result = stokes_parameters(
+            ds, xy_phase(_diode(0.0), ds["frequency"]), leakage=leakage
+        )
+        for p in "IQUV":
+            stokes[p].append(float(result["data"].sel(polarisation=p)[0, 0, 0]))
+    np.testing.assert_allclose(stokes["I"], 1.0)
+    np.testing.assert_allclose([stokes[p] for p in "QUV"], 0.0, atol=1e-12)
+
+
+def _source_stokes(q, u_stokes, v, parallactic_angle, frequency=FREQUENCY):
+    stokes = np.stack([np.ones_like(frequency), q, u_stokes, v])
+    return xr.Dataset(
+        {
+            "stokes": (("polarisation", "frequency"), stokes),
+            "stokes_error": (
+                ("polarisation", "frequency"),
+                np.full(stokes.shape, 0.01),
+            ),
+        },
+        coords={"polarisation": ["I", "Q", "U", "V"], "frequency": frequency},
+        attrs={
+            "parallactic_angle": parallactic_angle,
+            "feed_angle": 45.0,
+            "mjd": 60000.0,
+        },
+    )
+
+
+def test_instrumental_polarisation_round_trip():
+    # Leakage measured on an unpolarised source removes itself
+    leak = 0.02 * np.exp(1j * 0.4)
+    q = 30.0
+    angle = np.deg2rad(q + 45.0)
+    sky = np.conj(leak) * np.exp(2j * angle)
+    measured = _source_stokes(
+        np.full(3, sky.real), np.full(3, sky.imag), np.full(3, 0.01), q
+    )
+    leakage = instrumental_polarisation(measured)
+    np.testing.assert_allclose(leakage.sel(polarisation="Q"), leak.real)
+    np.testing.assert_allclose(leakage.sel(polarisation="U"), leak.imag)
+    np.testing.assert_allclose(leakage.sel(polarisation="V"), 0.01)
+
+
+def _polarised(rm, angle_deg, fraction, reference_mhz, frequency, offset_deg=0.0):
+    wavelength_sq = (299792458 / (frequency * 1e6)) ** 2
+    reference_sq = (299792458 / (reference_mhz * 1e6)) ** 2
+    chi = np.deg2rad(angle_deg + offset_deg) + rm * (wavelength_sq - reference_sq)
+    linear = fraction * np.exp(2j * chi)
+    return linear.real, linear.imag
+
+
+def test_fit_rotation_measure():
+    frequency = np.linspace(704.0, 4032.0, 800)
+    q, uu = _polarised(-35.0, 20.0, 0.05, 1400.0, frequency)
+    stokes = _source_stokes(q, uu, np.zeros_like(q), 0.0, frequency)
+    rm, angle, fraction = fit_rotation_measure(stokes, 1400 * u.MHz)
+    assert rm.to_value(u.rad / u.m**2) == pytest.approx(-35.0, abs=0.01)
+    assert angle.to_value(u.deg) == pytest.approx(20.0, abs=0.1)
+    assert fraction == pytest.approx(0.05, rel=1e-3)
+
+
+def test_angle_offsets():
+    # Two sources with known polarisation, measured with a 4 deg angle error
+    # and a -2 rad/m2 ionosphere
+    frequency = np.linspace(704.0, 4032.0, 800)
+    measurements = []
+    for name, rm, angle in (("a", 10.0, -30.0), ("b", -50.0, 70.0)):
+        source = Source(
+            name,
+            SkyCoord(0, 0, unit="deg"),
+            polarisation=PolarisationModel(
+                943.5 * u.MHz, 0.05, angle * u.deg, rm * u.rad / u.m**2
+            ),
+        )
+        q, uu = _polarised(rm - 2.0, angle, 0.05, 943.5, frequency, offset_deg=4.0)
+        # The ionosphere also rotates the angle at the reference frequency
+        reference_sq = (299792458 / 943.5e6) ** 2
+        linear = (q + 1j * uu) * np.exp(-2j * 2.0 * reference_sq)
+        stokes = _source_stokes(
+            linear.real, linear.imag, np.zeros_like(q), 0.0, frequency
+        )
+        measurements.append((source, stokes))
+    table = angle_offsets(measurements, [-2.0, -2.0])
+    np.testing.assert_allclose(table["offset"], 4.0, atol=0.1)
+    np.testing.assert_allclose(table["rotation_measure"], [10.0, -50.0], atol=0.01)
+    no_model = Source("c", SkyCoord(0, 0, unit="deg"))
+    with pytest.raises(ValueError, match="No polarisation model"):
+        angle_offsets([(no_model, measurements[0][1])])

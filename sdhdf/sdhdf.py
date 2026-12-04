@@ -348,6 +348,7 @@ class SubBand:
         solution: xr.Dataset,
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
+        leakage: xr.DataArray | None = None,
     ) -> SubBand:
         """Convert flux-calibrated data to IAU Stokes I, Q, U and V.
 
@@ -361,6 +362,8 @@ class SubBand:
             feed_angle (Quantity, optional): Position angle of receptor A from
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
+            leakage (xr.DataArray, optional): Instrumental polarisation from
+                :func:`sdhdf.polarisation.instrumental_polarisation`.
 
         Returns:
             SubBand: The band in Stokes parameters.
@@ -374,7 +377,9 @@ class SubBand:
         phase = polarisation.xy_phase(counts, ds["frequency"])
         return replace(
             self,
-            astronomy_dataset=polarisation.stokes_parameters(ds, phase, feed_angle),
+            astronomy_dataset=polarisation.stokes_parameters(
+                ds, phase, feed_angle, leakage
+            ),
         )
 
     def remove_faraday_rotation(self, rotation_measure: xr.DataArray) -> SubBand:
@@ -672,6 +677,7 @@ class SDHDF:
         solutions: Mapping[tuple[str, str], xr.Dataset],
         feed_angle: Quantity = 45 * u.deg,
         diode: bool | None = None,
+        leakage: xr.DataArray | None = None,
     ) -> SDHDF:
         """Convert every flux-calibrated band to IAU Stokes parameters.
 
@@ -683,19 +689,28 @@ class SDHDF:
             feed_angle (Quantity, optional): Position angle of receptor A from
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
+            leakage (xr.DataArray, optional): Instrumental polarisation over
+                all bands, from
+                :func:`sdhdf.polarisation.instrumental_polarisation`.
 
         Returns:
             SDHDF: The copy in Stokes parameters.
         """
         stokes = self.map_subbands(
             lambda sb: sb.to_stokes(
-                solutions[(sb.beam_label, sb.label)], feed_angle, diode
+                solutions[(sb.beam_label, sb.label)], feed_angle, diode, leakage
             )
         )
         return stokes.with_history(
             "sdhdf.to_stokes",
             "Converted to IAU Stokes parameters",
-            {"feed_angle": str(feed_angle.to(u.deg)), "diode": str(diode)},
+            {
+                "feed_angle": str(feed_angle.to(u.deg)),
+                "diode": str(diode),
+                "leakage": "none"
+                if leakage is None
+                else str(leakage.attrs.get("source", "given")),
+            },
         )
 
     def correct_ionosphere(
