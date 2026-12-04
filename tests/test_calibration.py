@@ -1,0 +1,579 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import astropy.units as u
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+from astropy.coordinates import SkyCoord
+from conftest import data_path
+
+from sdhdf import SDHDF, calibration
+from sdhdf.sdhdf import Beam, SubBand
+from sdhdf.skymodel import FluxModel, Source
+
+SOURCE = Source(
+    "test",
+    SkyCoord("04:08:20.38", "-65:45:09.1", unit=(u.hourangle, u.deg)),
+    flux=(FluxModel(1 * u.GHz, (20.0,), log=False),),
+)
+FREQUENCY = np.arange(1344.25, 1472, 0.5)
+# Beam FWHM times frequency, arcmin MHz
+BEAM = 20000.0
+
+
+def _positions(east, north):
+    pointing = SOURCE.position.spherical_offsets_by(east * u.arcmin, north * u.arcmin)
+    ra = pointing.ra.to_string(unit=u.hourangle, sep=":", precision=3)
+    dec = pointing.dec.to_string(sep=":", precision=2, alwayssign=True)
+    return ra, dec
+
+
+def make_scan(
+    direction, true_offset=(0.0, 0.0), across=0.0, gain=100.0, seed=1, elevation=60.0
+):
+    """A synthetic arm through SOURCE with AA and BB gains in counts per Jy."""
+    rng = np.random.default_rng(seed)
+    along = np.linspace(-60, 60, 400)
+    direction = np.asarray(direction, dtype=float)
+    normal = np.array([-direction[1], direction[0]])
+    east, north = (along[:, None] * direction + across * normal).T
+    ra, dec = _positions(east, north)
+    fwhm = BEAM / FREQUENCY
+    distance_sq = (east[:, None] - true_offset[0]) ** 2 + (
+        north[:, None] - true_offset[1]
+    ) ** 2
+    beam = np.exp(-4 * np.log(2) * distance_sq / fwhm**2)
+    flux = SOURCE.flux_density(FREQUENCY * u.MHz).to_value(u.Jy)
+    gains = np.array([gain, 0.8 * gain, 0, 0])[None, :, None]
+    data = gains * (flux * beam / 2)[:, None, :] + 1000 + 0.01 * along[:, None, None]
+    data = data + rng.normal(0, 0.5, data.shape)
+    return xr.Dataset(
+        {
+            "data": (("time", "polarisation", "frequency", "bin"), data[..., None]),
+            "flags": (
+                ("time", "frequency"),
+                np.zeros((along.size, FREQUENCY.size), bool),
+            ),
+            "weights": (("time", "frequency"), np.ones((along.size, FREQUENCY.size))),
+        },
+        coords={
+            "time": 61061 + np.arange(along.size) / 86400,
+            "polarisation": ["AA", "BB", "CR", "CI"],
+            "frequency": ("frequency", FREQUENCY, {"units": "MHz"}),
+            "RIGHT_ASCENSION": ("time", ra),
+            "DECLINATION": ("time", dec),
+            "ELEVATION_ANGLE": ("time", np.full(along.size, elevation)),
+        },
+    )
+
+
+def make_cold_sky(diode_jy=1.4, gain=100.0):
+    """Calibrator data of a cold-sky pointing, with a 1 MHz diode grid."""
+    frequency = np.arange(1344.5, 1472, 1.0)
+    n_time = 5
+    off = np.full((n_time, 4, frequency.size, 1), 1000.0)
+    step = np.array([gain, 0.8 * gain, 0, 0]) * diode_jy
+    on = off + step[None, :, None, None]
+    shape = (n_time, frequency.size)
+    return xr.Dataset(
+        {
+            "on": (("time", "polarisation", "frequency", "bin"), on),
+            "off": (("time", "polarisation", "frequency", "bin"), off),
+            "flags": (("time", "frequency"), np.zeros(shape, bool)),
+            "weights": (("time", "frequency"), np.ones(shape)),
+        },
+        coords={
+            "time": 61061 + np.arange(n_time) / 86400,
+            "polarisation": ["AA", "BB", "CR", "CI"],
+            "frequency": ("frequency", frequency, {"units": "MHz"}),
+        },
+    )
+
+
+def test_scan_offsets():
+    scan = make_scan((0.0, 1.0), across=2.0)
+    along, across, direction = calibration.scan_offsets(scan, SOURCE.position)
+    assert direction == pytest.approx([0, 1], abs=1e-3)
+    assert along[[0, -1]] == pytest.approx([-60, 60], abs=0.01)
+    assert np.median(across) == pytest.approx(2.0, abs=0.01)
+
+
+def test_fit_cross_scan():
+    fit = calibration.fit_cross_scan(make_scan((1.0, 0.0)), SOURCE.position)
+    flux = 20.0
+    assert fit["amplitude"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        100 * flux / 2, rel=2e-3
+    )
+    assert fit["amplitude"].sel(polarisation="BB").to_numpy() == pytest.approx(
+        80 * flux / 2, rel=2e-3
+    )
+    assert fit["fwhm"].to_numpy() == pytest.approx(BEAM / FREQUENCY, rel=2e-3)
+    assert fit["centre"].to_numpy() == pytest.approx(0, abs=0.05)
+
+
+def test_fit_ignores_flagged_rfi():
+    scan = make_scan((1.0, 0.0))
+    scan["data"][100:110, :, 20:40] += 1e5
+    scan["flags"][100:110, 20:40] = True
+    fit = calibration.fit_cross_scan(scan, SOURCE.position)
+    assert fit["amplitude"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        1000, rel=2e-3
+    )
+
+
+def test_cross_scan_peak_corrects_pointing():
+    offset = (2.0, -1.5)
+    first = calibration.fit_cross_scan(make_scan((1.0, 0.0), offset), SOURCE.position)
+    second = calibration.fit_cross_scan(
+        make_scan((0.0, 1.0), offset, seed=2), SOURCE.position
+    )
+    # Each arm misses the source, so sees less than the peak
+    assert first["amplitude"].sel(polarisation="AA").to_numpy().max() < 990
+    peak = calibration.cross_scan_peak(first, second)
+    assert peak["peak"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        1000, rel=3e-3
+    )
+    assert peak["offset_east"].to_numpy() == pytest.approx(offset[0], abs=0.05)
+    assert peak["offset_north"].to_numpy() == pytest.approx(offset[1], abs=0.05)
+    fwhm = (BEAM / FREQUENCY * u.arcmin).to_value(u.rad)
+    expected = np.pi / (4 * np.log(2)) * fwhm**2
+    assert peak["beam_solid_angle"].to_numpy() == pytest.approx(expected, rel=5e-3)
+
+
+def test_parallel_arms():
+    first = calibration.fit_cross_scan(make_scan((1.0, 0.0)), SOURCE.position)
+    with pytest.raises(ValueError, match="parallel"):
+        calibration.cross_scan_peak(first, first)
+
+
+def test_noise_diode_counts():
+    counts = calibration.noise_diode_counts(make_cold_sky(diode_jy=1.4))
+    assert counts.sel(polarisation="AA").to_numpy() == pytest.approx(140)
+    assert counts.sel(polarisation="BB").to_numpy() == pytest.approx(112)
+
+
+def test_noise_diode_flux():
+    solution = calibration.noise_diode_flux(
+        make_scan((1.0, 0.0), (1.0, 1.0)),
+        make_scan((0.0, 1.0), (1.0, 1.0), seed=2),
+        make_cold_sky(diode_jy=1.4),
+        SOURCE,
+        assume="gain",
+        gain_elevation=False,
+    )
+    # The scans are averaged onto the diode's 1 MHz channels
+    assert solution.sizes["frequency"] == 128
+    diode = solution["noise_diode"].sel(polarisation=["AA", "BB"])
+    assert diode.to_numpy() == pytest.approx(1.4, rel=3e-3)
+    assert solution.attrs["calibrator"] == "test"
+
+
+def _solution():
+    return calibration.noise_diode_flux(
+        make_scan((1.0, 0.0)),
+        make_scan((0.0, 1.0), seed=2),
+        make_cold_sky(diode_jy=1.4),
+        SOURCE,
+        assume="gain",
+    )
+
+
+def _target(gain=100.0, flux=3.0):
+    """Off-source sky of 1000 counts plus an unpolarised source of ``flux`` Jy."""
+    scan = make_scan((1.0, 0.0), gain=gain)
+    gains = np.array([gain, 0.8 * gain, 0, 0])[None, :, None, None]
+    data = 1000 * gains / gain + gains * flux / 2
+    return scan.assign(
+        data=scan["data"].copy(data=np.broadcast_to(data, scan["data"].shape))
+    )
+
+
+def test_apply_flux_calibration_jy():
+    calibrated = calibration.apply_flux_calibration(_target(), _solution())
+    data = calibrated["data"].isel(bin=0)
+    total = (data.sel(polarisation="AA") + data.sel(polarisation="BB")).to_numpy()
+    sky = 1000 / 100 + 1000 / 100  # the 1000 count baseline in Jy
+    assert total == pytest.approx(3.0 + sky, rel=5e-3)
+    assert calibrated["data"].attrs["units"] == "Jy"
+
+
+def test_apply_flux_calibration_tracks_gain_with_diode():
+    # Gain halved since calibration, and the diode on during the observation
+    target = _target(gain=50.0)
+    cold = make_cold_sky(diode_jy=1.4, gain=50.0)
+    step = cold["on"] - cold["off"]
+    target["data"] = target["data"] + 0.5 * step.isel(time=0).interp(
+        frequency=target["frequency"], kwargs={"fill_value": "extrapolate"}
+    )
+    calibrated = calibration.apply_flux_calibration(
+        target, _solution(), calibrator=cold
+    )
+    aa = calibrated["data"].sel(polarisation="AA").to_numpy()
+    # 1000 counts of sky is 20 Jy at the new gain
+    assert aa == pytest.approx(1000 / 50 + 1.5, rel=5e-3)
+
+
+def test_apply_flux_calibration_kelvin():
+    solution = _solution()
+    jy = calibration.apply_flux_calibration(_target(), solution)["data"]
+    kelvin = calibration.apply_flux_calibration(_target(), solution, unit="K")["data"]
+    fwhm = (BEAM / FREQUENCY) * u.arcmin
+    solid_angle = np.pi / (4 * np.log(2)) * fwhm**2
+    expected = (1 * u.Jy).to(
+        u.K,
+        equivalencies=u.brightness_temperature(
+            FREQUENCY * u.MHz, beam_area=solid_angle
+        ),
+    )
+    ratio = (kelvin / jy).sel(polarisation="AA").isel(bin=0, time=0).to_numpy()
+    assert ratio == pytest.approx(expected.value, rel=5e-3)
+
+
+def test_unknown_unit():
+    with pytest.raises(ValueError, match="Unknown unit"):
+        calibration.apply_flux_calibration(_target(), _solution(), unit="mJy")
+
+
+def test_diode_off_despite_calibrator_data():
+    # Calibrator data recorded but the diode not switching
+    cold = make_cold_sky(diode_jy=0.0)
+    calibrated = calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=cold
+    )
+    aa = calibrated["data"].sel(polarisation="AA").to_numpy()
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+
+
+def test_assume_is_required():
+    with pytest.raises(TypeError):
+        calibration.noise_diode_flux(  # type: ignore[call-arg]
+            make_scan((1.0, 0.0)), make_scan((0.0, 1.0)), make_cold_sky(), SOURCE
+        )
+    with pytest.raises(ValueError, match="assume"):
+        calibration.noise_diode_flux(
+            make_scan((1.0, 0.0)),
+            make_scan((0.0, 1.0)),
+            make_cold_sky(),
+            SOURCE,
+            assume="tsys",
+        )
+
+
+def test_gain_change_between_calibrator_and_reference(caplog):
+    # Calibrator scanned at twice the gain of the diode reference
+    scans = (
+        make_scan((1.0, 0.0), gain=200.0),
+        make_scan((0.0, 1.0), gain=200.0, seed=2),
+    )
+    # The diode reference at half the gain: 500 counts off-source, 140 for the diode
+    cold = make_cold_sky(diode_jy=1.4, gain=100.0)
+    cold["off"][:] = 500.0
+    cold["on"] = cold["off"] + (make_cold_sky(diode_jy=1.4)["on"] - 1000.0)
+
+    gain = calibration.noise_diode_flux(
+        *scans, cold, SOURCE, assume="gain", gain_elevation=False
+    )
+    assert "Off-source power differs" in caplog.text
+    assert gain["system_power_ratio"].sel(
+        polarisation="AA"
+    ).to_numpy() == pytest.approx(2, rel=1e-3)
+    assert gain["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        0.7, rel=5e-3
+    )
+
+    tsys = calibration.noise_diode_flux(
+        *scans, cold, SOURCE, assume="system_temperature", gain_elevation=False
+    )
+    assert tsys["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
+        1.4, rel=5e-3
+    )
+    assert tsys.attrs["assume"] == "system_temperature"
+
+
+def test_diode_override():
+    cold = make_cold_sky(diode_jy=1.4, gain=50.0)
+    # diode=False ignores the calibrator data and uses the calibration gain
+    ignored = calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=cold, diode=False
+    )
+    aa = ignored["data"].sel(polarisation="AA").to_numpy()
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+    with pytest.raises(ValueError, match="no diode signal"):
+        calibration.apply_flux_calibration(
+            _target(), _solution(), calibrator=make_cold_sky(diode_jy=0.0), diode=True
+        )
+    with pytest.raises(ValueError, match="no calibrator data"):
+        calibration.apply_flux_calibration(_target(), _solution(), diode=True)
+
+
+def _observation(name, start, gain, direction=(1.0, 0.0), gradient=0.0, across=0.0):
+    ds = make_scan(direction, across=across)
+    along = np.linspace(-60, 60, ds.sizes["time"])[:, None, None, None]
+    data = (ds["data"] + gradient * (along + 60)) * gain / 100
+    ds = ds.assign(data=data).assign_coords(
+        time=start + np.arange(ds.sizes["time"]) / 86400
+    )
+    band = SimpleNamespace(astronomy_dataset=ds, beam_label="beam_0", label="band_0")
+    return SimpleNamespace(filename=Path(name), subbands=[band])
+
+
+def test_system_power():
+    observations = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 100.0),
+        _observation("c", 61061.02, 50.0),
+    ]
+    table = calibration.system_power(observations)
+    assert table["file"].tolist() == ["a", "b", "c"]
+    assert table["AA_step"].isna().tolist() == [True, False, False]
+    assert table["AA_step"].iloc[2] == pytest.approx(0.5, rel=1e-2)
+    assert table["gain_step"].tolist() == [False, False, True]
+    assert table["gain_state"].tolist() == [0, 0, 1]
+    assert table["gap_minutes"].iloc[1] == pytest.approx(14.4 - 399 / 60, abs=0.01)
+    assert table["step_method"].tolist()[1:] == ["overlap", "overlap"]
+
+
+def test_system_power_ignores_sky_along_repeated_sweeps():
+    # Sweeps in the same direction with brighter sky at the end: their edges
+    # differ but the same sky matches
+    observations = [
+        _observation("a", 61061.0, 100.0, gradient=5.0),
+        _observation("b", 61061.01, 100.0, gradient=5.0),
+    ]
+    table = calibration.system_power(observations)
+    assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
+    assert not table["gain_step"].any()
+
+
+def test_system_power_looks_back_for_overlap():
+    # b is elsewhere on brighter sky; c is back over a's sky at half the gain
+    observations = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 130.0, across=600.0),
+        _observation("c", 61061.02, 50.0),
+    ]
+    table = calibration.system_power(observations)
+    assert table["step_method"].tolist()[1:] == ["edges", "overlap"]
+    assert table["reference"].iloc[2] == "a"
+    total = table["AA_step"].iloc[1] * table["AA_step"].iloc[2]
+    assert total == pytest.approx(0.5, rel=1e-2)
+
+
+def test_system_power_crossing_arms_use_edges():
+    observations = [
+        _observation("a", 61061.0, 100.0),
+        _observation("b", 61061.01, 50.0, direction=(0.0, 1.0)),
+    ]
+    table = calibration.system_power(observations)
+    assert table["step_method"].iloc[1] == "edges"
+    assert table["AA_step"].iloc[1] == pytest.approx(0.5, rel=1e-2)
+
+
+def test_system_power_real_file():
+    obs = SDHDF.from_file(data_path("sdhdf_v4.0.hdf"))
+    table = calibration.system_power([obs])
+    assert len(table) == len(obs.subbands)
+    assert not table["gain_step"].any()
+
+
+def test_gain_elevation_curves():
+    curves = calibration.gain_elevation_curves()
+    assert set(curves["frequency"]) == {1408, 3100, 3200, 3968}
+    # The October 2023 1408 MHz curve peaks near 65 deg
+    gain = calibration.relative_gain(
+        np.array([20.0, 40.0, 65.0]), [1000, 1408] * u.MHz, 60219, curves
+    )
+    assert gain[2] == pytest.approx(1.0, abs=1e-3)
+    # Extrapolated below the fitted 40 deg, and flat below 1408 MHz
+    assert gain[0, 1] == pytest.approx(0.8967 + 0.003175 * 20 - 2.439e-5 * 20**2)
+    assert gain[0, 1] < gain[1, 1]
+    assert gain[:, 0] == pytest.approx(gain[:, 1])
+
+
+def test_gain_elevation_warns_outside_fit(tmp_path, caplog):
+    path = tmp_path / "curve.toml"
+    path.write_text(
+        '[[curve]]\nfrequency = "1400 MHz"\ndate = "2025-01-01"\n'
+        "elevation_range = [45, 85]\ncoefficients = [0.4, 0.01]\n"
+    )
+    solution = calibration.scan_flux_scale(
+        make_scan((1.0, 0.0), elevation=40.0),
+        make_scan((0.0, 1.0), seed=2, elevation=40.0),
+        SOURCE,
+        gain_elevation=path,
+    )
+    assert "outside the 45-85 deg" in caplog.text
+    assert solution["relative_gain"].sel(elevation=40.0).to_numpy() == pytest.approx(
+        0.8
+    )
+
+
+def _linear_curve(tmp_path):
+    path = tmp_path / "curve.toml"
+    path.write_text(
+        '[[curve]]\nfrequency = "1400 MHz"\ndate = "2025-01-01"\n'
+        "elevation_range = [0, 90]\ncoefficients = [0.4, 0.01]\n"
+    )
+    return path
+
+
+def test_scan_flux_scale():
+    solution = calibration.scan_flux_scale(
+        make_scan((1.0, 0.0)),
+        make_scan((0.0, 1.0), seed=2),
+        SOURCE,
+        gain_elevation=False,
+    )
+    scale = solution["jy_per_count"]
+    assert scale.sel(polarisation="AA").to_numpy() == pytest.approx(0.01, rel=3e-3)
+    assert scale.sel(polarisation="BB").to_numpy() == pytest.approx(0.0125, rel=3e-3)
+    assert scale.sel(polarisation="CR").to_numpy() == pytest.approx(
+        np.sqrt(0.01 * 0.0125), rel=3e-3
+    )
+    assert "relative_gain" not in solution
+
+
+def test_gain_elevation_correction(tmp_path):
+    # Dish gain 0.8 at the calibrator's 40 deg and 1.0 at the target's 60 deg
+    curve = _linear_curve(tmp_path)
+    solution = calibration.scan_flux_scale(
+        make_scan((1.0, 0.0), gain=80.0, elevation=40.0),
+        make_scan((0.0, 1.0), gain=80.0, seed=2, elevation=40.0),
+        SOURCE,
+        gain_elevation=curve,
+    )
+    assert solution.attrs["elevation"] == pytest.approx(40)
+    calibrated = calibration.apply_flux_calibration(_target(gain=100.0), solution)
+    aa = calibrated["data"].sel(polarisation="AA").to_numpy()
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+
+
+def test_missing_elevation():
+    with pytest.raises(ValueError, match="ELEVATION_ANGLE"):
+        calibration.scan_flux_scale(
+            make_scan((1.0, 0.0)).drop_vars("ELEVATION_ANGLE"),
+            make_scan((0.0, 1.0), seed=2),
+            SOURCE,
+        )
+
+
+def _power_table():
+    return pd.DataFrame(
+        {
+            "mjd": [1.0, 2.0, 3.0],
+            "beam": "beam_0",
+            "band": "band_0",
+            "AA_step": [np.nan, 0.5, 1.02],
+            "BB_step": [np.nan, 0.25, 0.99],
+            "gap_minutes": [np.nan, 1.0, 1.0],
+            "gain_step": [False, True, False],
+        }
+    )
+
+
+def test_transfer_flux_scale():
+    solution = xr.Dataset(
+        {
+            "jy_per_count": ("polarisation", [0.01, 0.01, 0.01, 0.01]),
+            "counts": ("polarisation", [140.0, 112.0, 0.0, 0.0]),
+        },
+        coords={"polarisation": ["AA", "BB", "CR", "CI"]},
+        attrs={"scan_mjd": 1.5},
+    )
+    later = calibration.transfer_flux_scale(solution, _power_table(), "band_0", 3.5)
+    assert later["jy_per_count"].to_numpy() == pytest.approx(
+        [0.02, 0.04, 0.02**0.5 * 0.04**0.5, 0.02**0.5 * 0.04**0.5]
+    )
+    assert later["counts"].sel(polarisation="AA") == pytest.approx(70)
+    # Backwards in time from after the step
+    earlier = calibration.transfer_flux_scale(
+        solution.assign_attrs(scan_mjd=2.5), _power_table(), "band_0", 1.2
+    )
+    assert earlier["jy_per_count"].sel(polarisation="AA") == pytest.approx(0.005)
+    # No step in between
+    same = calibration.transfer_flux_scale(solution, _power_table(), "band_0", 1.9)
+    assert same["jy_per_count"].to_numpy() == pytest.approx(0.01)
+
+
+def test_transfer_warns_on_long_gap(caplog):
+    table = _power_table()
+    table.loc[1, "gap_minutes"] = 480
+    solution = xr.Dataset(
+        {"jy_per_count": ("polarisation", [0.01, 0.01])},
+        coords={"polarisation": ["AA", "BB"]},
+        attrs={"scan_mjd": 1.5},
+    )
+    calibration.transfer_flux_scale(solution, table, "band_0", 3.5)
+    assert "480 min gap" in caplog.text
+
+
+def test_find_cross_scans():
+    arms = [
+        _observation("ra1", 61061.0, 100.0),
+        _observation("dec1", 61061.01, 100.0, direction=(0.0, 1.0)),
+        _observation("elsewhere", 61061.02, 100.0, across=600.0),
+        _observation("ra2", 61061.03, 100.0),
+        _observation("ra3", 61061.04, 100.0),
+        _observation("dec2", 61061.05, 100.0, direction=(0.0, 1.0)),
+    ]
+    pairs = calibration.find_cross_scans(arms, SOURCE.position)
+    names = [(a.filename.name, b.filename.name) for a, b in pairs]
+    assert names == [("ra1", "dec1"), ("ra3", "dec2")]
+
+
+def _sdhdf(ds):
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    band = SubBand("band_0", "beam_0", ds)
+    return SDHDF(metadata, [Beam("beam_0", [band])])
+
+
+def test_calibrate_sdhdf():
+    solutions = calibration.scan_flux_scales(
+        _sdhdf(make_scan((1.0, 0.0))),
+        _sdhdf(make_scan((0.0, 1.0), seed=2)),
+        SOURCE,
+        cold_sky=None,
+    )
+    assert list(solutions) == [("beam_0", "band_0")]
+    calibrated = _sdhdf(_target()).calibrate(solutions)
+    data = calibrated["beam_0"]["band_0"].astronomy_dataset["data"]
+    assert data.sel(polarisation="AA").to_numpy() == pytest.approx(11.5, rel=5e-3)
+    last = calibrated.history.iloc[-1]
+    assert "sdhdf.calibrate" in last.to_numpy().astype(str)
+    with pytest.raises(KeyError, match="No solution"):
+        _sdhdf(_target()).calibrate({})
+
+
+def test_solution_netcdf_roundtrip(tmp_path):
+    solution = _solution()
+    path = tmp_path / "solution.nc"
+    solution.to_netcdf(path)
+    with xr.open_dataset(path) as read:
+        assert read["jy_per_count"].to_numpy() == pytest.approx(
+            solution["jy_per_count"].to_numpy()
+        )
+        assert read.attrs["calibrator"] == "test"
+        assert "relative_gain" in read
+
+
+def test_to_stokes_sdhdf():
+    first = _sdhdf(make_scan((1.0, 0.0)))
+    second = _sdhdf(make_scan((0.0, 1.0), seed=2))
+    cold_sky = SDHDF(
+        first.metadata,
+        [Beam("beam_0", [SubBand("band_0", "beam_0", _target(), make_cold_sky())])],
+    )
+    solutions = calibration.scan_flux_scales(first, second, SOURCE, cold_sky=cold_sky)
+    target = _target().assign_coords(
+        PARALLACTIC_ANGLE=("time", np.zeros(_target().sizes["time"]))
+    )
+    stokes = _sdhdf(target).calibrate(solutions).to_stokes(solutions)
+    data = stokes["beam_0"]["band_0"].astronomy_dataset["data"]
+    assert list(data["polarisation"].to_numpy()) == ["I", "Q", "U", "V"]
+    assert data.sel(polarisation="I").to_numpy() == pytest.approx(23.0, rel=5e-3)
+    assert np.abs(data.sel(polarisation=["Q", "U", "V"]).to_numpy()).max() < 0.05
+    assert "sdhdf.to_stokes" in stokes.history.iloc[-1].to_numpy().astype(str)
