@@ -12,8 +12,10 @@ import astropy.units as u
 import dask
 import h5py
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import xarray as xr
+from astropy.coordinates import EarthLocation
 from astropy.units import Quantity
 from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
@@ -375,6 +377,18 @@ class SubBand:
             astronomy_dataset=polarisation.stokes_parameters(ds, phase, feed_angle),
         )
 
+    def remove_faraday_rotation(self, rotation_measure: xr.DataArray) -> SubBand:
+        """Derotate Stokes Q and U. See :func:`sdhdf.polarisation.remove_faraday_rotation`."""
+        rm = rotation_measure
+        if "time" in rm.dims:
+            rm = rm.interp(time=self.astronomy_dataset["time"])
+        return replace(
+            self,
+            astronomy_dataset=polarisation.remove_faraday_rotation(
+                self.astronomy_dataset, rm
+            ),
+        )
+
 
 def _select_polarisation(ds: xr.Dataset, polarisation: int | str) -> xr.Dataset:
     if isinstance(polarisation, str):
@@ -682,6 +696,51 @@ class SDHDF:
             "sdhdf.to_stokes",
             "Converted to IAU Stokes parameters",
             {"feed_angle": str(feed_angle.to(u.deg)), "diode": str(diode)},
+        )
+
+    def correct_ionosphere(
+        self,
+        location: EarthLocation,
+        iono_model_name: str = "ionex",
+        **iono_kwargs: Any,
+    ) -> SDHDF:
+        """Remove ionospheric Faraday rotation from Stokes data.
+
+        The rotation measure is computed once per beam along the dish's line
+        of sight (:func:`sdhdf.polarisation.ionospheric_rotation_measure`).
+
+        Args:
+            location (EarthLocation): The telescope.
+            iono_model_name (str, optional): spinifex ionospheric model.
+                Defaults to "ionex".
+            **iono_kwargs: Passed to spinifex.
+
+        Returns:
+            SDHDF: The corrected copy.
+        """
+        rms = {
+            beam.label: polarisation.ionospheric_rotation_measure(
+                beam.subbands[0].astronomy_dataset,
+                location,
+                iono_model_name,
+                **iono_kwargs,
+            )
+            for beam in self.beams
+        }
+        corrected = self.map_subbands(
+            lambda sb: sb.remove_faraday_rotation(rms[sb.beam_label])
+        )
+        median = float(
+            np.median(np.concatenate([rm.to_numpy() for rm in rms.values()]))
+        )
+        return corrected.with_history(
+            "sdhdf.correct_ionosphere",
+            "Removed ionospheric Faraday rotation",
+            {
+                "model": iono_model_name,
+                "median_rotation_measure": f"{median:.3f} rad / m2",
+                **{key: str(value) for key, value in iono_kwargs.items()},
+            },
         )
 
     def load(self, progress: bool = True) -> SDHDF:
