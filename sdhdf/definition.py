@@ -12,26 +12,24 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
-Candidates = dict[str, tuple[str, ...]]
-
 
 @dataclass(frozen=True)
 class Definition:
     """Names and conventions of the SDHDF format across versions.
 
-    Each ``Candidates`` mapping gives, for a canonical (SDHDF 4.0) role, the
-    names it has had, newest first. See ``definition.toml`` for details.
+    Each mapping of tuples gives, for a canonical (SDHDF 4.0) role, the names
+    it has had, newest first. See ``definition.toml`` for details.
     """
 
     latest_version: str
     data_dims: tuple[str, ...]
-    groups: Candidates
-    file_tables: Candidates
-    configuration_tables: Candidates
-    beam_tables: Candidates
-    band_tables: Candidates
-    astronomy_datasets: Candidates
-    calibrator_datasets: Candidates
+    groups: dict[str, tuple[str, ...]]
+    file_tables: dict[str, tuple[str, ...]]
+    configuration_tables: dict[str, tuple[str, ...]]
+    beam_tables: dict[str, tuple[str, ...]]
+    band_tables: dict[str, tuple[str, ...]]
+    astronomy_datasets: dict[str, tuple[str, ...]]
+    calibrator_datasets: dict[str, tuple[str, ...]]
     column_renames: dict[str, dict[str, str]]
     required_columns: dict[str, dict[str, float | str]]
     table_descriptions: dict[str, str]
@@ -49,7 +47,7 @@ class Definition:
         return self.column_renames.get(table.removeprefix("calibrator_"), {})
 
 
-def _candidates(table: dict[str, list[str]]) -> Candidates:
+def _candidates(table: dict[str, list[str]]) -> dict[str, tuple[str, ...]]:
     return {role: tuple(names) for role, names in table.items()}
 
 

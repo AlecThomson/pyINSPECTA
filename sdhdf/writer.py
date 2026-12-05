@@ -22,8 +22,6 @@ from sdhdf.schema import polarisation_labels
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF, Beam, SubBand
 
-PendingWrites = list[tuple[da.Array, h5py.Dataset]]
-
 
 def compound_attr(
     value: Any, description: str = "", unit: str | None = None
@@ -122,7 +120,7 @@ def write_array(
     name: str,
     arr: xr.DataArray,
     dtype: type[np.generic],
-    pending: PendingWrites,
+    pending: list[tuple[da.Array, h5py.Dataset]],
 ) -> h5py.Dataset:
     """Create a dataset for a DataArray; dask arrays are added to ``pending`` to store later."""
     data = arr.data
@@ -179,7 +177,7 @@ def write_data_group(
     ds: xr.Dataset,
     variables: dict[str, str],
     description: str,
-    pending: PendingWrites,
+    pending: list[tuple[da.Array, h5py.Dataset]],
 ) -> None:
     """Write an astronomy or calibrator data group (data, frequency, flags, weights)."""
     _set_class(group, "sdhdf_data", description)
@@ -270,7 +268,9 @@ def band_parameters_row(
     return row
 
 
-def write_beam(h5: h5py.File, beam: Beam, pending: PendingWrites) -> None:
+def write_beam(
+    h5: h5py.File, beam: Beam, pending: list[tuple[da.Array, h5py.Dataset]]
+) -> None:
     """Write a beam group: its bands and band_parameters tables."""
     group = h5.create_group(beam.label)
     _set_class(
@@ -300,7 +300,9 @@ def write_beam(h5: h5py.File, beam: Beam, pending: PendingWrites) -> None:
         )
 
 
-def write_band(beam_group: h5py.Group, sb: SubBand, pending: PendingWrites) -> None:
+def write_band(
+    beam_group: h5py.Group, sb: SubBand, pending: list[tuple[da.Array, h5py.Dataset]]
+) -> None:
     """Write a band group: astronomy data, calibrator data and observation metadata."""
     group = beam_group.create_group(sb.label)
     _set_class(
@@ -428,7 +430,7 @@ def write_sdhdf(
             if name.endswith("configuration"):
                 write_table(config, name, table.table, units=table.units)
 
-        pending: PendingWrites = []
+        pending: list[tuple[da.Array, h5py.Dataset]] = []
         for beam in sdhdf.beams:
             write_beam(h5, beam, pending)
         # Local threads: open h5py files can't be sent to other processes

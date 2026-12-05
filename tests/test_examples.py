@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import runpy
 import shutil
 from pathlib import Path
@@ -8,9 +7,6 @@ from pathlib import Path
 import nbconvert
 import nbformat
 import pytest
-
-# Make Jupyter happy
-os.environ["JUPYTER_PLATFORM_DIRS"] = "1"
 
 
 def examples(pattern: str) -> list[Path]:
@@ -21,6 +17,8 @@ def examples(pattern: str) -> list[Path]:
 @pytest.mark.parametrize("notebook", examples("*.ipynb"), ids=lambda nb: nb.name)
 def test_example_notebook(notebook: Path, tmpdir, monkeypatch):
     """Run Jupyter notebook and ensure it executes without errors."""
+    # Opt in to Jupyter's new path layout, which silences its migration warning
+    monkeypatch.setenv("JUPYTER_PLATFORM_DIRS", "1")
     if notebook.name == "pegasus.ipynb":
         pytest.importorskip("spinifex")
     # Notebooks read their data relative to their own directory, as in the docs
