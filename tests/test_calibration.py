@@ -401,6 +401,16 @@ def test_flux_scale_agrees_between_calibrators():
     assert float((diode[0] / diode[1]).median()) == pytest.approx(1, abs=0.02)
 
 
+@pytest.mark.filterwarnings("error::astropy.coordinates.IllegalSecondWarning")
+def test_scan_offsets_read_60_seconds():
+    # Integration 92 of this scan records its declination as -63:02:60.00
+    scan = SDHDF.from_file(data_path("uwl_230729_075042.join.hdf"))
+    source = calibration.find_scanned_source(scan)
+    ds = scan["beam_0"]["band_006"].astronomy_dataset
+    along, _, _ = calibration.compute_scan_offsets(ds, source.position)
+    assert np.all(np.diff(along[90:95]) > 0)
+
+
 def test_zoom_band_matched_across_files():
     joined = SDHDF.from_file(data_path("uwl_230407_091401.join.hdf"))
     zoom = SDHDF.from_file(data_path("uwl_230407_091401.zoom.hdf"))

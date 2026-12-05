@@ -23,7 +23,14 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import xarray as xr
-from astropy.coordinates import TETE, AltAz, Angle, EarthLocation, SkyCoord
+from astropy.coordinates import (
+    TETE,
+    AltAz,
+    Angle,
+    EarthLocation,
+    IllegalSecondWarning,
+    SkyCoord,
+)
 from astropy.time import Time
 from astropy.units import Quantity
 from numpy.typing import NDArray
@@ -66,11 +73,14 @@ def _frequency_unit(ds: xr.Dataset | xr.DataArray) -> u.UnitBase:
 
 
 def _pointing(ds: xr.Dataset) -> SkyCoord:
-    return SkyCoord(
-        ds["RIGHT_ASCENSION"].to_numpy().astype(str),
-        ds["DECLINATION"].to_numpy().astype(str),
-        unit=(u.hourangle, u.deg),
-    )
+    with warnings.catch_warnings():
+        # Some files round seconds up to 60, which astropy carries into the minute
+        warnings.simplefilter("ignore", IllegalSecondWarning)
+        return SkyCoord(
+            ds["RIGHT_ASCENSION"].to_numpy().astype(str),
+            ds["DECLINATION"].to_numpy().astype(str),
+            unit=(u.hourangle, u.deg),
+        )
 
 
 def measure_pointing_errors(
