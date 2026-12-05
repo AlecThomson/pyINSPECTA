@@ -511,6 +511,11 @@ def measure_diode_signal(calibrator: xr.Dataset) -> pd.DataFrame:
     )
 
 
+def _has_diode_bins(calibrator: xr.Dataset) -> bool:
+    polarisations = set(calibrator["polarisation"].to_numpy().astype(str))
+    return {"on", "off"} <= set(calibrator.data_vars) and {"AA", "BB"} <= polarisations
+
+
 def is_diode_on(signal: pd.DataFrame, threshold: float = 0.01) -> bool:
     """Whether a :func:`measure_diode_signal` result shows the diode switching."""
     if (signal["fraction"] < -threshold).all():
@@ -1183,6 +1188,8 @@ def select_diode_counts(
     if calibrator is None:
         return None
     if diode is False:
+        if not _has_diode_bins(calibrator):
+            return None
         signal = measure_diode_signal(calibrator)
         if is_diode_on(signal):
             logger.warning(
@@ -1387,7 +1394,7 @@ def measure_system_power(
         start = float(ds["time"].min())
         diode_on = None
         diode = None
-        if sb.calibrator_dataset is not None:
+        if sb.calibrator_dataset is not None and _has_diode_bins(sb.calibrator_dataset):
             signal = measure_diode_signal(sb.calibrator_dataset)
             diode_on = is_diode_on(signal)
             if diode_on:

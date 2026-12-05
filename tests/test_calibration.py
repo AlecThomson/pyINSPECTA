@@ -571,6 +571,20 @@ def test_diode_override():
         calibration.apply_flux_calibration(_target(), _solution(), diode=True)
 
 
+@pytest.mark.parametrize("change", ["linear_names", "no_bins"])
+def test_diode_off_without_aa_bb_bins(change):
+    cold = make_cold_sky(diode_jy=1.4, gain=50.0)
+    if change == "linear_names":
+        cold = cold.assign_coords(polarisation=["XX", "YY", "XY", "YX"])
+    else:
+        cold = cold.drop_vars(["on", "off"])
+    calibrated = calibration.apply_flux_calibration(
+        _target(), _solution(), calibrator=cold, diode=False
+    )
+    aa = calibrated["data"].sel(polarisation="AA").to_numpy()
+    assert aa == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+
+
 def _observation(
     name,
     start,
