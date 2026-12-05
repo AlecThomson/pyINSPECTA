@@ -223,6 +223,12 @@ def warn_rotation_within_blocks(
 
     Cross products in the feed frame rotate with the parallactic angle, so
     averaging them over a large change depolarises the sky signal.
+
+    Args:
+        ds (xr.Dataset): Band dataset with a ``PARALLACTIC_ANGLE`` coordinate.
+        n (int): Integrations per block.
+        limit (Quantity, optional): Largest allowed distance from the block's
+            mean angle. Defaults to 5 deg.
     """
     if n <= 1 or "PARALLACTIC_ANGLE" not in ds.coords:
         return

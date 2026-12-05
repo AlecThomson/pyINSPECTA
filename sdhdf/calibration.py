@@ -517,7 +517,19 @@ def _has_diode_bins(calibrator: xr.Dataset) -> bool:
 
 
 def is_diode_on(signal: pd.DataFrame, threshold: float = 0.01) -> bool:
-    """Whether a :func:`measure_diode_signal` result shows the diode switching."""
+    """Whether a :func:`measure_diode_signal` result shows the diode switching.
+
+    Warns when the signal is negative in both AA and BB, as when the on and
+    off bins are swapped.
+
+    Args:
+        signal (pd.DataFrame): Result of :func:`measure_diode_signal`.
+        threshold (float, optional): Smallest ``fraction`` of the off power
+            that counts as switching. Defaults to 0.01.
+
+    Returns:
+        bool: True if the diode signal of AA or BB is above ``threshold``.
+    """
     if (signal["fraction"] < -threshold).all():
         logger.warning(
             "The noise diode signal is negative: the on and off bins look swapped"
@@ -1033,7 +1045,14 @@ def interpolate_to_frequency(
 ) -> xr.DataArray:
     """Interpolate onto ``frequency``, holding the edge values for half a channel.
 
-    ``frequency`` is converted to the units of ``arr``'s frequency axis.
+    Args:
+        arr (xr.DataArray): Values on a ``frequency`` axis.
+        frequency (xr.DataArray): Frequencies to interpolate to, converted to
+            the units of ``arr``'s frequency axis.
+
+    Returns:
+        xr.DataArray: ``arr`` at ``frequency``, NaN beyond half a channel
+        from its edges.
     """
     grid = np.asarray(arr["frequency"].to_numpy())
     half = 0.5 * float(np.median(np.abs(np.diff(grid))))
