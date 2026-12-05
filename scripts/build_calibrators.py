@@ -140,7 +140,9 @@ def pb13_3c138() -> TabulatedPolarisation:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--server", default="vizier.cds.unistra.fr", help="VizieR mirror")
+    parser.add_argument(
+        "--server", default="vizier.cds.unistra.fr", help="VizieR mirror"
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -194,7 +196,6 @@ def main() -> None:
     ]
     body = "\n".join(source.to_toml() for source in sources)
     args.output.write_text(f"{HEADER}\n{body}", encoding="utf-8")
-    print(f"Wrote {args.output}")
 
 
 if __name__ == "__main__":
