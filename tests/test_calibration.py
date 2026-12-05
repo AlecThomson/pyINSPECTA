@@ -13,7 +13,7 @@ from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from conftest import data_path
 
-from sdhdf import SDHDF, calibration
+from sdhdf import SDHDF, averaging, calibration
 from sdhdf.sdhdf import Beam, SubBand
 from sdhdf.skymodel import FluxModel, Source
 
@@ -366,6 +366,16 @@ def test_count_scale_of_processed_pegasus_files(name):
     assert SDHDF.from_file(data_path(name)).measure_count_scale() == pytest.approx(
         1, abs=0.01
     )
+
+
+def test_count_scale_with_astronomy_coarser_than_calibrator():
+    obs = SDHDF.from_file(data_path("uwl_250104_134956.join.hdf"))
+    for band in obs.beams[0].subbands:
+        # 2.5 MHz astronomy channels against 1 MHz calibrator channels
+        assert band.calibrator_dataset is not None
+        astronomy = averaging.average(band.astronomy_dataset, frequency=5)
+        scale = calibration.measure_count_scale(astronomy, band.calibrator_dataset)
+        assert scale == pytest.approx(1, abs=0.02)
 
 
 def test_zoom_band_matched_across_files():
