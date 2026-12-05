@@ -547,6 +547,19 @@ def test_angle_offsets_per_model_and_channel():
     np.testing.assert_allclose(result["minimum_frequency"].iloc[1], 1680, atol=10)
     np.testing.assert_allclose(result["maximum_frequency"].iloc[1], 4032)
     assert result["channels"].iloc[0] == (chosen == 0).sum() - 1  # RFI clipped
+    # A model whose channels are all flagged gives NaN, not an error
+    flagged = frequency > 1600
+    stokes = _source_stokes(
+        np.where(flagged, np.nan, q),
+        np.where(flagged, np.nan, uu),
+        np.zeros_like(q),
+        0.0,
+        frequency,
+    ).assign_attrs(source="3C138")
+    result = measure_angle_offsets([stokes], SkyModel((source,)), [0.0])
+    np.testing.assert_allclose(result["offset"].iloc[0], 4.0, atol=0.05)
+    assert np.isnan(result["offset"].iloc[1])
+    assert result["channels"].iloc[1] == 0
 
 
 def test_angle_offsets_warn_without_coverage(caplog):

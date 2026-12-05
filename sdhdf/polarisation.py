@@ -602,6 +602,17 @@ def summarise_angle_offsets(
     offset = channels["offset"].to_numpy()
     error = channels["offset_error"].to_numpy()
     good = np.isfinite(offset) & np.isfinite(error) & (error > 0)
+    if not good.any():
+        names = (
+            "offset",
+            "offset_error",
+            "residual_rotation_measure",
+            "fraction",
+            "model_fraction",
+            "minimum_frequency",
+            "maximum_frequency",
+        )
+        return dict.fromkeys(names, np.nan) | {"channels": 0}
     # Centre on the circular mean so that clipping and fitting do not straddle the wrap
     centre = np.degrees(0.5 * np.angle(np.mean(np.exp(2j * np.radians(offset[good])))))
     offset = (offset - centre + 90) % 180 - 90 + centre
