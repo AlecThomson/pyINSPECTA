@@ -1,8 +1,8 @@
 ==========================================
-pyINSPECTA
+pySDHDF
 ==========================================
 
-Python tooliong for reading, interactive with, and writing SDHDF files.
+Python tooling for reading, interacting with, and writing SDHDF files.
 
 Contents
 ==========================================

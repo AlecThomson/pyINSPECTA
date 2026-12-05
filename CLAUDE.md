@@ -1,4 +1,4 @@
-# pyINSPECTA style guide
+# pySDHDF style guide
 
 - KISS: try the simpler way before anything complex.
 - No module-level constants. Keep variables local to where they are used. Format details (names across SDHDF versions, renames, the version written, dimension order) live in `sdhdf/data/definition.toml`.
