@@ -86,9 +86,9 @@ version.source = "vcs"
 build.hooks.vcs.version-file = "sdhdf/_version.py"
 
 [project.urls]
-Homepage = "https://github.com/AlecThomson/pyINSPECTA"
-Documentation = "https://pyinspecta.readthedocs.io"
-"Bug Tracker" = "https://github.com/AlecThomson/pyINSPECTA/issues"
+Homepage = "https://github.com/AlecThomson/pySDHDF"
+Documentation = "https://pysdhdf.readthedocs.io"
+"Bug Tracker" = "https://github.com/AlecThomson/pySDHDF/issues"
 "SDHDF definition" = "https://doi.org/10.25919/q1hf-8p06"
 
 [tool.ty.analysis]

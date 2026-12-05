@@ -386,7 +386,7 @@ def write_sdhdf(
         tables["history"].table,
         history.generate_history_row(
             "sdhdf.write",
-            f"Written as SDHDF {definition().latest_version} by sdhdf (pyINSPECTA) {__version__}",
+            f"Written as SDHDF {definition().latest_version} by sdhdf (pySDHDF) {__version__}",
             {"filename": str(filename), "source_version": sdhdf.metadata.version},
         ),
     )
@@ -410,7 +410,7 @@ def write_sdhdf(
                             {
                                 "PROCESS": ["sdhdf.write"],
                                 "SOFTWARE": ["sdhdf"],
-                                "SOFTWARE_DESCRIPTION": ["pyINSPECTA"],
+                                "SOFTWARE_DESCRIPTION": ["pySDHDF"],
                                 "SOFTWARE_VERSION": [__version__],
                             }
                         ),
