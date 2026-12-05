@@ -14,20 +14,19 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import TEST_FILES, data_path
+from conftest import bundled_test_files, data_path
 
 from sdhdf import SDHDF, upgrade
 
-BIN = os.environ.get("SDHDF_INSPECTA_BIN", "")
 pytestmark = pytest.mark.skipif(
-    not BIN or not os.environ.get("SDHDF_RUNTIME"),
+    not os.environ.get("SDHDF_INSPECTA_BIN") or not os.environ.get("SDHDF_RUNTIME"),
     reason="INSPECTA not available (set SDHDF_INSPECTA_BIN and SDHDF_RUNTIME)",
 )
 
 
 def _run(prog: str, *args, cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [str(Path(BIN) / prog), *map(str, args)],
+        [str(Path(os.environ["SDHDF_INSPECTA_BIN"]) / prog), *map(str, args)],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -61,7 +60,7 @@ def our_dump(path: Path) -> np.ndarray:
     return np.array(rows)
 
 
-@pytest.mark.parametrize("name", TEST_FILES)
+@pytest.mark.parametrize("name", bundled_test_files())
 def test_inspecta_reads_upgraded_files(name, tmp_path):
     """INSPECTA reads files upgraded to 4.0 exactly as it reads the originals."""
     src = tmp_path / name

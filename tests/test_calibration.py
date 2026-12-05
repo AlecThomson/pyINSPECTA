@@ -16,18 +16,25 @@ from sdhdf import SDHDF, calibration
 from sdhdf.sdhdf import Beam, SubBand
 from sdhdf.skymodel import FluxModel, Source
 
-SOURCE = Source(
-    "test",
-    SkyCoord("04:08:20.38", "-65:45:09.1", unit=(u.hourangle, u.deg)),
-    flux=(FluxModel(1 * u.GHz, (20.0,), log=False),),
-)
-FREQUENCY = np.arange(1344.25, 1472, 0.5)
-# Beam FWHM times frequency, arcmin MHz
-BEAM = 20000.0
+
+def synthetic_source() -> Source:
+    """A flat 20 Jy source at the position of PKS 0407-658."""
+    return Source(
+        "test",
+        SkyCoord("04:08:20.38", "-65:45:09.1", unit=(u.hourangle, u.deg)),
+        flux=(FluxModel(1 * u.GHz, (20.0,), log=False),),
+    )
+
+
+def beam_fwhm_arcmin(frequency_mhz):
+    """FWHM of the synthetic beam at each frequency."""
+    return 20000.0 / np.asarray(frequency_mhz)
 
 
 def _positions(east, north):
-    pointing = SOURCE.position.spherical_offsets_by(east * u.arcmin, north * u.arcmin)
+    pointing = synthetic_source().position.spherical_offsets_by(
+        east * u.arcmin, north * u.arcmin
+    )
     ra = pointing.ra.to_string(unit=u.hourangle, sep=":", precision=3)
     dec = pointing.dec.to_string(sep=":", precision=2, alwayssign=True)
     return ra, dec
@@ -36,19 +43,20 @@ def _positions(east, north):
 def make_scan(
     direction, true_offset=(0.0, 0.0), across=0.0, gain=100.0, seed=1, elevation=60.0
 ):
-    """A synthetic arm through SOURCE with AA and BB gains in counts per Jy."""
+    """A synthetic arm through the synthetic source with AA and BB gains in counts per Jy."""
     rng = np.random.default_rng(seed)
+    frequency = np.arange(1344.25, 1472, 0.5)
     along = np.linspace(-60, 60, 400)
     direction = np.asarray(direction, dtype=float)
     normal = np.array([-direction[1], direction[0]])
     east, north = (along[:, None] * direction + across * normal).T
     ra, dec = _positions(east, north)
-    fwhm = BEAM / FREQUENCY
+    fwhm = beam_fwhm_arcmin(frequency)
     distance_sq = (east[:, None] - true_offset[0]) ** 2 + (
         north[:, None] - true_offset[1]
     ) ** 2
     beam = np.exp(-4 * np.log(2) * distance_sq / fwhm**2)
-    flux = SOURCE.flux_density(FREQUENCY * u.MHz).to_value(u.Jy)
+    flux = synthetic_source().flux_density(frequency * u.MHz).to_value(u.Jy)
     gains = np.array([gain, 0.8 * gain, 0, 0])[None, :, None]
     data = gains * (flux * beam / 2)[:, None, :] + 1000 + 0.01 * along[:, None, None]
     data = data + rng.normal(0, 0.5, data.shape)
@@ -57,14 +65,14 @@ def make_scan(
             "data": (("time", "polarisation", "frequency", "bin"), data[..., None]),
             "flags": (
                 ("time", "frequency"),
-                np.zeros((along.size, FREQUENCY.size), bool),
+                np.zeros((along.size, frequency.size), bool),
             ),
-            "weights": (("time", "frequency"), np.ones((along.size, FREQUENCY.size))),
+            "weights": (("time", "frequency"), np.ones((along.size, frequency.size))),
         },
         coords={
             "time": 61061 + np.arange(along.size) / 86400,
             "polarisation": ["AA", "BB", "CR", "CI"],
-            "frequency": ("frequency", FREQUENCY, {"units": "MHz"}),
+            "frequency": ("frequency", frequency, {"units": "MHz"}),
             "RIGHT_ASCENSION": ("time", ra),
             "DECLINATION": ("time", dec),
             "ELEVATION_ANGLE": ("time", np.full(along.size, elevation)),
@@ -97,14 +105,16 @@ def make_cold_sky(diode_jy=1.4, gain=100.0):
 
 def test_scan_offsets():
     scan = make_scan((0.0, 1.0), across=2.0)
-    along, across, direction = calibration.compute_scan_offsets(scan, SOURCE.position)
+    along, across, direction = calibration.compute_scan_offsets(
+        scan, synthetic_source().position
+    )
     assert direction == pytest.approx([0, 1], abs=1e-3)
     assert along[[0, -1]] == pytest.approx([-60, 60], abs=0.01)
     assert np.median(across) == pytest.approx(2.0, abs=0.01)
 
 
 def test_fit_cross_scan():
-    fit = calibration.fit_cross_scan(make_scan((1.0, 0.0)), SOURCE.position)
+    fit = calibration.fit_cross_scan(make_scan((1.0, 0.0)), synthetic_source().position)
     flux = 20.0
     assert fit["amplitude"].sel(polarisation="AA").to_numpy() == pytest.approx(
         100 * flux / 2, rel=2e-3
@@ -112,7 +122,9 @@ def test_fit_cross_scan():
     assert fit["amplitude"].sel(polarisation="BB").to_numpy() == pytest.approx(
         80 * flux / 2, rel=2e-3
     )
-    assert fit["fwhm"].to_numpy() == pytest.approx(BEAM / FREQUENCY, rel=2e-3)
+    assert fit["fwhm"].to_numpy() == pytest.approx(
+        beam_fwhm_arcmin(fit["frequency"]), rel=2e-3
+    )
     assert fit["centre"].to_numpy() == pytest.approx(0, abs=0.05)
 
 
@@ -120,7 +132,7 @@ def test_fit_ignores_flagged_rfi():
     scan = make_scan((1.0, 0.0))
     scan["data"][100:110, :, 20:40] += 1e5
     scan["flags"][100:110, 20:40] = True
-    fit = calibration.fit_cross_scan(scan, SOURCE.position)
+    fit = calibration.fit_cross_scan(scan, synthetic_source().position)
     assert fit["amplitude"].sel(polarisation="AA").to_numpy() == pytest.approx(
         1000, rel=2e-3
     )
@@ -128,9 +140,11 @@ def test_fit_ignores_flagged_rfi():
 
 def test_cross_scan_peak_corrects_pointing():
     offset = (2.0, -1.5)
-    first = calibration.fit_cross_scan(make_scan((1.0, 0.0), offset), SOURCE.position)
+    first = calibration.fit_cross_scan(
+        make_scan((1.0, 0.0), offset), synthetic_source().position
+    )
     second = calibration.fit_cross_scan(
-        make_scan((0.0, 1.0), offset, seed=2), SOURCE.position
+        make_scan((0.0, 1.0), offset, seed=2), synthetic_source().position
     )
     # Each arm misses the source, so sees less than the peak
     assert first["amplitude"].sel(polarisation="AA").to_numpy().max() < 990
@@ -140,13 +154,15 @@ def test_cross_scan_peak_corrects_pointing():
     )
     assert peak["offset_east"].to_numpy() == pytest.approx(offset[0], abs=0.05)
     assert peak["offset_north"].to_numpy() == pytest.approx(offset[1], abs=0.05)
-    fwhm = (BEAM / FREQUENCY * u.arcmin).to_value(u.rad)
+    fwhm = (beam_fwhm_arcmin(peak["frequency"]) * u.arcmin).to_value(u.rad)
     expected = np.pi / (4 * np.log(2)) * fwhm**2
     assert peak["beam_solid_angle"].to_numpy() == pytest.approx(expected, rel=5e-3)
 
 
 def test_parallel_arms():
-    first = calibration.fit_cross_scan(make_scan((1.0, 0.0)), SOURCE.position)
+    first = calibration.fit_cross_scan(
+        make_scan((1.0, 0.0)), synthetic_source().position
+    )
     with pytest.raises(ValueError, match="parallel"):
         calibration.measure_cross_scan_peak(first, first)
 
@@ -162,7 +178,7 @@ def test_noise_diode_flux():
         make_scan((1.0, 0.0), (1.0, 1.0)),
         make_scan((0.0, 1.0), (1.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
-        SOURCE,
+        synthetic_source(),
         assume="gain",
         gain_elevation=False,
     )
@@ -178,7 +194,7 @@ def _solution():
         make_scan((1.0, 0.0)),
         make_scan((0.0, 1.0), seed=2),
         make_cold_sky(diode_jy=1.4),
-        SOURCE,
+        synthetic_source(),
         assume="gain",
     )
 
@@ -258,12 +274,13 @@ def test_apply_flux_calibration_kelvin():
     solution = _solution()
     jy = calibration.apply_flux_calibration(_target(), solution)["data"]
     kelvin = calibration.apply_flux_calibration(_target(), solution, unit="K")["data"]
-    fwhm = (BEAM / FREQUENCY) * u.arcmin
+    frequency = jy["frequency"].to_numpy()
+    fwhm = beam_fwhm_arcmin(frequency) * u.arcmin
     solid_angle = np.pi / (4 * np.log(2)) * fwhm**2
     expected = (1 * u.Jy).to(
         u.K,
         equivalencies=u.brightness_temperature(
-            FREQUENCY * u.MHz, beam_area=solid_angle
+            frequency * u.MHz, beam_area=solid_angle
         ),
     )
     ratio = (kelvin / jy).sel(polarisation="AA").isel(bin=0, time=0).to_numpy()
@@ -288,14 +305,17 @@ def test_diode_off_despite_calibrator_data():
 def test_assume_is_required():
     with pytest.raises(TypeError):
         calibration.measure_noise_diode_flux(  # type: ignore[call-arg] # ty: ignore[missing-argument]
-            make_scan((1.0, 0.0)), make_scan((0.0, 1.0)), make_cold_sky(), SOURCE
+            make_scan((1.0, 0.0)),
+            make_scan((0.0, 1.0)),
+            make_cold_sky(),
+            synthetic_source(),
         )
     with pytest.raises(ValueError, match="assume"):
         calibration.measure_noise_diode_flux(
             make_scan((1.0, 0.0)),
             make_scan((0.0, 1.0)),
             make_cold_sky(),
-            SOURCE,
+            synthetic_source(),
             assume="tsys",
         )
 
@@ -312,7 +332,7 @@ def test_gain_change_between_calibrator_and_reference(caplog):
     cold["on"] = cold["off"] + (make_cold_sky(diode_jy=1.4)["on"] - 1000.0)
 
     gain = calibration.measure_noise_diode_flux(
-        *scans, cold, SOURCE, assume="gain", gain_elevation=False
+        *scans, cold, synthetic_source(), assume="gain", gain_elevation=False
     )
     assert "Off-source power differs" in caplog.text
     assert gain["system_power_ratio"].sel(
@@ -323,7 +343,11 @@ def test_gain_change_between_calibrator_and_reference(caplog):
     )
 
     tsys = calibration.measure_noise_diode_flux(
-        *scans, cold, SOURCE, assume="system_temperature", gain_elevation=False
+        *scans,
+        cold,
+        synthetic_source(),
+        assume="system_temperature",
+        gain_elevation=False,
     )
     assert tsys["noise_diode"].sel(polarisation="AA").to_numpy() == pytest.approx(
         1.4, rel=5e-3
@@ -530,7 +554,7 @@ def test_gain_elevation_warns_outside_fit(tmp_path, caplog):
     solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0), elevation=40.0),
         make_scan((0.0, 1.0), seed=2, elevation=40.0),
-        SOURCE,
+        synthetic_source(),
         gain_elevation=path,
     )
     assert "outside the 45-85 deg" in caplog.text
@@ -552,7 +576,7 @@ def test_scan_flux_scale():
     solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0)),
         make_scan((0.0, 1.0), seed=2),
-        SOURCE,
+        synthetic_source(),
         gain_elevation=False,
     )
     scale = solution["jy_per_count"]
@@ -570,7 +594,7 @@ def test_gain_elevation_correction(tmp_path):
     solution = calibration.solve_flux_scale(
         make_scan((1.0, 0.0), gain=80.0, elevation=40.0),
         make_scan((0.0, 1.0), gain=80.0, seed=2, elevation=40.0),
-        SOURCE,
+        synthetic_source(),
         gain_elevation=curve,
     )
     assert solution.attrs["elevation"] == pytest.approx(40)
@@ -584,7 +608,7 @@ def test_missing_elevation():
         calibration.solve_flux_scale(
             make_scan((1.0, 0.0)).drop_vars("ELEVATION_ANGLE"),
             make_scan((0.0, 1.0), seed=2),
-            SOURCE,
+            synthetic_source(),
         )
 
 
@@ -647,7 +671,7 @@ def test_find_cross_scans():
         _observation("ra3", 61061.04, 100.0),
         _observation("dec2", 61061.05, 100.0, direction=(0.0, 1.0)),
     ]
-    pairs = calibration.find_cross_scans(arms, SOURCE.position)
+    pairs = calibration.find_cross_scans(arms, synthetic_source().position)
     names = [
         (str(a.filename).split("/")[-1], str(b.filename).split("/")[-1])
         for a, b in pairs
@@ -665,7 +689,7 @@ def test_calibrate_sdhdf():
     solutions = calibration.solve_flux_scales(
         _sdhdf(make_scan((1.0, 0.0))),
         _sdhdf(make_scan((0.0, 1.0), seed=2)),
-        SOURCE,
+        synthetic_source(),
         cold_sky=None,
     )
     assert list(solutions) == [("beam_0", "band_0")]
@@ -697,7 +721,9 @@ def test_to_stokes_sdhdf():
         first.metadata,
         [Beam("beam_0", [SubBand("band_0", "beam_0", _target(), make_cold_sky())])],
     )
-    solutions = calibration.solve_flux_scales(first, second, SOURCE, cold_sky=cold_sky)
+    solutions = calibration.solve_flux_scales(
+        first, second, synthetic_source(), cold_sky=cold_sky
+    )
     target = _target().assign_coords(
         PARALLACTIC_ANGLE=("time", np.zeros(_target().sizes["time"]))
     )

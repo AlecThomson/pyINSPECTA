@@ -8,7 +8,7 @@ import pytest
 
 from sdhdf import SDHDF
 from sdhdf.attributes import decode_attr, is_placeholder
-from sdhdf.constants import DATA_DIMS
+from sdhdf.definition import definition
 
 
 @pytest.mark.parametrize(
@@ -115,12 +115,12 @@ def test_damaged_v4_loads(damaged_v4):
     assert sdhdf.metadata.telescope is None
     sb = sdhdf.subbands[0]
     ds = sb.astronomy_dataset
-    assert ds["data"].dims == DATA_DIMS
+    assert ds["data"].dims == definition().data_dims
     assert ds.sizes["polarisation"] == 4
     assert ds["frequency"].attrs["units"] == "MHz"  # default when unit is a placeholder
     assert "uncertain" not in ds["data"].attrs
     assert sb.calibrator_dataset is not None
-    assert sb.calibrator_dataset["on"].dims == DATA_DIMS
+    assert sb.calibrator_dataset["on"].dims == definition().data_dims
 
 
 def test_damaged_file_flags_with_default_telescope(damaged_v4):
@@ -137,7 +137,7 @@ def test_damaged_dimension_labels_v3(copy_of):
             del dset.attrs["DIMENSION_LABELS"]
             dset.attrs["DIMENSION_LABELS"] = np.bytes_("NOT SET")
     ds = SDHDF.from_file(path).subbands[0].astronomy_dataset
-    assert ds["data"].dims == DATA_DIMS
+    assert ds["data"].dims == definition().data_dims
     assert ds.sizes["frequency"] == 256
 
 
@@ -199,4 +199,4 @@ def test_description_keyed_attributes(copy_of):
     assert attrs["DIMENSION_LABELS"] == ["time", "polarisation", "frequency", "bin"]
     ds = SDHDF.from_file(path).subbands[0].astronomy_dataset
     assert ds["data"].attrs["units"] == "Jy"
-    assert ds["data"].dims == DATA_DIMS
+    assert ds["data"].dims == definition().data_dims

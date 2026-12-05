@@ -6,28 +6,36 @@ from pathlib import Path
 
 import pytest
 
-TEMPLATE_DIR = Path(__file__).parent / "data" / "templates"
-TEST_FILES = sorted(
-    p.name
-    for p in resources.files("sdhdf.data.tests").iterdir()
-    if p.name.endswith(".hdf")
-)
+
+def template_dir() -> Path:
+    return Path(__file__).parent / "data" / "templates"
+
+
+def bundled_test_files() -> list[str]:
+    """Names of the bundled test files (real observations)."""
+    return sorted(
+        p.name
+        for p in resources.files("sdhdf.data.tests").iterdir()
+        if p.name.endswith(".hdf")
+    )
 
 
 def data_path(name: str) -> Path:
     if name.startswith("sdhdf_template"):
-        return TEMPLATE_DIR / name
+        return template_dir() / name
     with resources.as_file(resources.files("sdhdf.data.tests") / name) as path:
         return Path(path)
 
 
-@pytest.fixture(params=TEST_FILES + sorted(p.name for p in TEMPLATE_DIR.glob("*.hdf")))
+@pytest.fixture(
+    params=bundled_test_files() + sorted(p.name for p in template_dir().glob("*.hdf"))
+)
 def any_file(request) -> Path:
     """Every bundled test file and SDHDF template."""
     return data_path(request.param)
 
 
-@pytest.fixture(params=TEST_FILES)
+@pytest.fixture(params=bundled_test_files())
 def test_file(request) -> Path:
     """Every bundled test file (real observations)."""
     return data_path(request.param)

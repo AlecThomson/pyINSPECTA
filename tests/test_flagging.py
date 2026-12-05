@@ -7,8 +7,6 @@ from conftest import data_path
 
 from sdhdf import SDHDF, flagging
 
-V3 = "sdhdf_v3.0.hdf"  # 829-830 MHz band
-
 
 def _rfi(f0, f1, rcvr="all", mjd0=0, mjd1=999999, obs="Parkes"):
     return pd.DataFrame(
@@ -19,7 +17,8 @@ def _rfi(f0, f1, rcvr="all", mjd0=0, mjd1=999999, obs="Parkes"):
 
 @pytest.fixture
 def band():
-    return SDHDF.from_file(data_path(V3)).subbands[0].astronomy_dataset
+    # Its first band covers 829-830 MHz
+    return SDHDF.from_file(data_path("sdhdf_v3.0.hdf")).subbands[0].astronomy_dataset
 
 
 def test_bundled_table_does_not_flag_clean_band(band):
@@ -102,7 +101,7 @@ def test_sigma_clip_finds_spike(band):
 
 
 def test_sdhdf_auto_flag_records_history():
-    sdhdf = SDHDF.from_file(data_path(V3))
+    sdhdf = SDHDF.from_file(data_path("sdhdf_v3.0.hdf"))
     sdhdf = sdhdf.auto_flag_rfi()
     assert list(sdhdf.history["PROCESS"].iloc[-2:]) == [
         "sdhdf.flag_persistent_rfi",

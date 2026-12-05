@@ -9,7 +9,7 @@ from conftest import data_path
 
 from sdhdf import SDHDF
 from sdhdf.attributes import parse_unit
-from sdhdf.constants import DATA_DIMS
+from sdhdf.definition import definition
 from sdhdf.reader import mjd_from_columns
 from sdhdf.tables import SDHDFTable, column_units
 
@@ -38,9 +38,9 @@ def test_common_representation(any_file):
     assert sdhdf.beams
     for sb in sdhdf.subbands:
         ds = sb.astronomy_dataset
-        assert ds["data"].dims == DATA_DIMS
-        assert set(ds["flags"].dims) <= set(DATA_DIMS)
-        assert set(ds["weights"].dims) <= set(DATA_DIMS)
+        assert ds["data"].dims == definition().data_dims
+        assert set(ds["flags"].dims) <= set(definition().data_dims)
+        assert set(ds["weights"].dims) <= set(definition().data_dims)
         assert ds["flags"].dtype == bool
         assert ds.sizes["frequency"] == ds["frequency"].size
         assert all(isinstance(d, str) and type(d) is str for d in ds["data"].dims)
