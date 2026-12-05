@@ -12,6 +12,7 @@ from typing import Any
 import astropy.units as u
 import h5py
 import numpy as np
+import xarray as xr
 
 from sdhdf.definition import definition
 
@@ -114,6 +115,20 @@ def parse_unit(text: str | None, default: str) -> u.UnitBase:
     if text is None or is_placeholder(text):
         text = default
     return u.Unit(definition().unit_spellings.get(text.strip(), text.strip()))
+
+
+def angle_in_degrees(values: xr.DataArray) -> xr.DataArray:
+    """Angles read from a file, converted from their recorded unit to degrees.
+
+    Args:
+        values (xr.DataArray): Angles, in degrees unless their ``units``
+            attribute says otherwise.
+
+    Returns:
+        xr.DataArray: The angles in degrees.
+    """
+    factor = float(parse_unit(values.attrs.get("units"), "deg").to(u.deg))
+    return (values.astype(float) * factor).assign_attrs(units="deg")
 
 
 def attr_unit(value: Any) -> str | None:

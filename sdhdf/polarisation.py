@@ -27,7 +27,7 @@ from astropy.units import Quantity
 from numpy.typing import NDArray
 
 from sdhdf import calibration
-from sdhdf.attributes import parse_unit
+from sdhdf.attributes import angle_in_degrees, parse_unit
 from sdhdf.averaging import mean_angle, samples_per_width
 from sdhdf.calibration import interpolate_to_frequency
 from sdhdf.logger import logger
@@ -98,7 +98,7 @@ def convert_to_stokes(
 
     Args:
         astronomy (xr.Dataset): Flux-calibrated astronomy dataset with a
-            ``PARALLACTIC_ANGLE`` coordinate in degrees.
+            ``PARALLACTIC_ANGLE`` coordinate.
         phase (xr.DataArray): Instrumental phase from :func:`measure_xy_phase`.
         feed_angle (Quantity, optional): Position angle of receptor A from
             the vertical, north through east. Defaults to 45 deg.
@@ -136,7 +136,8 @@ def convert_to_stokes(
             + 1j * leak.sel(polarisation="U", drop=True)
         ) * (aa + bb)
         circular = circular - leak.sel(polarisation="V", drop=True) * (aa + bb)
-    angle = np.deg2rad(astronomy["PARALLACTIC_ANGLE"]) + feed_angle.to_value(u.rad)
+    parallactic = angle_in_degrees(astronomy["PARALLACTIC_ANGLE"])
+    angle = np.deg2rad(parallactic) + feed_angle.to_value(u.rad)
     # A mirror image of the feed frame, rotated onto the sky
     sky_linear = np.conj(feed_linear) * np.exp(2j * angle)
     stokes = xr.concat(
@@ -161,7 +162,7 @@ def compute_ionospheric_rotation_measure(
 
     Args:
         astronomy (xr.Dataset): Dataset with ``AZIMUTH_ANGLE`` and
-            ``ELEVATION_ANGLE`` coordinates in degrees, and time in MJD.
+            ``ELEVATION_ANGLE`` coordinates, and time in MJD.
         location (EarthLocation): The telescope.
         iono_model_name (str, optional): spinifex ionospheric model. Defaults
             to "ionex".
@@ -183,8 +184,8 @@ def compute_ionospheric_rotation_measure(
 
     times = Time(astronomy["time"].to_numpy(), format="mjd", scale="utc")
     altaz = AltAz(
-        az=astronomy["AZIMUTH_ANGLE"].to_numpy() * u.deg,
-        alt=astronomy["ELEVATION_ANGLE"].to_numpy() * u.deg,
+        az=angle_in_degrees(astronomy["AZIMUTH_ANGLE"]).to_numpy() * u.deg,
+        alt=angle_in_degrees(astronomy["ELEVATION_ANGLE"]).to_numpy() * u.deg,
         obstime=times,
         location=location,
     )
@@ -304,7 +305,10 @@ def measure_source_stokes(
         )
         datasets = [arm.astronomy_dataset for arm in calibrated]
         arm_angles = u.Quantity(
-            [mean_angle(ds["PARALLACTIC_ANGLE"].to_numpy() * u.deg) for ds in datasets]
+            [
+                mean_angle(angle_in_degrees(ds["PARALLACTIC_ANGLE"]).to_numpy() * u.deg)
+                for ds in datasets
+            ]
         )
         parallactic = float(mean_angle(arm_angles).to_value(u.deg))
         peaks = xr.Dataset(
@@ -343,11 +347,11 @@ def measure_source_stokes(
             mjd=float(first_data["time"].mean()),
             parallactic_angle=parallactic,
             azimuth=float(
-                mean_angle(first_data["AZIMUTH_ANGLE"].to_numpy() * u.deg).to_value(
-                    u.deg
-                )
+                mean_angle(
+                    angle_in_degrees(first_data["AZIMUTH_ANGLE"]).to_numpy() * u.deg
+                ).to_value(u.deg)
             ),
-            elevation=float(first_data["ELEVATION_ANGLE"].mean()),
+            elevation=float(angle_in_degrees(first_data["ELEVATION_ANGLE"]).mean()),
             feed_angle=feed_angle.to_value(u.deg),
         )
     )

@@ -106,6 +106,12 @@ def test_receptor_a_points_along_feed_angle():
     angle = 0.5 * np.degrees(np.arctan2(stokes["U"], stokes["Q"]))
     np.testing.assert_allclose(angle, [45.0, 55.0, 15.0])
     np.testing.assert_allclose(stokes["I"], 1.0)
+    # The parallactic angle is read in the unit the file records
+    radians = np.deg2rad([0.0, 10.0, -30.0])
+    ds = _feed_data(1.0, 0.0, 0j, radians).assign_coords(
+        PARALLACTIC_ANGLE=("time", radians, {"units": "rad"})
+    )
+    np.testing.assert_allclose(_stokes(ds)["U"], stokes["U"])
 
 
 def test_source_angle_is_fixed_on_the_sky():

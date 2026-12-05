@@ -37,7 +37,7 @@ from numpy.typing import NDArray
 from scipy.optimize import curve_fit
 
 from sdhdf import averaging
-from sdhdf.attributes import parse_unit
+from sdhdf.attributes import angle_in_degrees, parse_unit
 from sdhdf.logger import logger
 from sdhdf.skymodel import SkyModel, Source
 
@@ -643,7 +643,7 @@ def _elevation(ds: xr.Dataset) -> xr.DataArray:
     if "ELEVATION_ANGLE" not in ds.coords:
         msg = "No ELEVATION_ANGLE in the data; pass gain_elevation=False to skip it"
         raise ValueError(msg)
-    return ds["ELEVATION_ANGLE"].astype(float)
+    return angle_in_degrees(ds["ELEVATION_ANGLE"])
 
 
 def solve_flux_scale(
