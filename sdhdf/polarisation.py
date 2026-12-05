@@ -212,8 +212,8 @@ def remove_faraday_rotation(
         xr.Dataset: The derotated dataset.
     """
     data = stokes["data"]
-    frequency = data["frequency"].to_numpy() * u.Unit(
-        data["frequency"].attrs.get("units", "MHz")
+    frequency = data["frequency"].to_numpy() * parse_unit(
+        data["frequency"].attrs.get("units"), "MHz"
     )
     wavelength_sq = xr.DataArray(
         (speed_of_light / frequency).to_value(u.m) ** 2,
@@ -482,7 +482,9 @@ def fit_rotation_measure(
         msg = "Install rm-lite for RM synthesis: pip install sdhdf[polarisation]"
         raise ImportError(msg) from missing
     data = stokes["stokes"]
-    frequency = data["frequency"].to_numpy() * u.MHz
+    frequency = data["frequency"].to_numpy() * parse_unit(
+        data["frequency"].attrs.get("units"), "MHz"
+    )
     wavelength_sq = (speed_of_light / frequency).to_value(u.m) ** 2
     reference_sq = float((speed_of_light / reference_frequency).to_value(u.m) ** 2)
     total = data.sel(polarisation="I").to_numpy()

@@ -343,7 +343,9 @@ def write_band(beam_group: h5py.Group, sb: SubBand, pending: PendingWrites) -> N
 
 
 def _coord_units(ds: xr.Dataset) -> dict[str, str]:
-    return {
+    # observation_parameters_table writes MJD and FRACTIONAL_MJD in days when the
+    # data have none
+    return {"MJD": "d", "FRACTIONAL_MJD": "d"} | {
         str(name): c.attrs["units"]
         for name, c in ds.coords.items()
         if "units" in c.attrs

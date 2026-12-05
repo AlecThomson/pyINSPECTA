@@ -21,6 +21,7 @@ from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
 from sdhdf import averaging, calibration, flagging, history, polarisation
+from sdhdf.attributes import parse_unit
 from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -965,10 +966,10 @@ class SDHDF:
         if isinstance(bins, int):
             width = bins
         else:
-            unit = "s"
+            unit: str | u.UnitBase = "s"
             if axis == "frequency" and self.subbands:
                 frequency = self.subbands[0].astronomy_dataset["frequency"]
-                unit = frequency.attrs.get("units", "MHz")
+                unit = parse_unit(frequency.attrs.get("units"), "MHz")
             width = Quantity(bins, unit)
         return self.average(**{axis: width}, method="median" if use_median else "mean")
 

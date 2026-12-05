@@ -5,11 +5,13 @@ from __future__ import annotations
 import warnings
 from importlib import resources
 
+import astropy.units as u
 import numpy as np
 import pandas as pd
 import xarray as xr
 from astropy.stats import mad_std, sigma_clip
 
+from sdhdf.attributes import parse_unit
 from sdhdf.constants import DATA_DIMS
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -88,15 +90,19 @@ def flag_persistent_rfi(
         xr.Dataset: Dataset with updated flags.
     """
     rfi = select_rfi(rfi, telescope=telescope, receiver=receiver)
-    freq = ds["frequency"]
+    freq_mhz = ds["frequency"] * parse_unit(
+        ds["frequency"].attrs.get("units"), "MHz"
+    ).to(u.MHz)
     mjd = ds["time"]
     have_mjd = bool(np.all(np.asarray(mjd) > 1000))  # real MJDs, not indices
-    new = xr.zeros_like(freq * mjd, dtype=bool)
-    for _, row in rfi.iterrows():
-        in_band = (freq >= row["freq0 MHz"]) & (freq <= row["freq1 MHz"])
+    new = xr.zeros_like(freq_mhz * mjd, dtype=bool)
+    for low, high, start, end in zip(
+        rfi["freq0 MHz"], rfi["freq1 MHz"], rfi["MJD0"], rfi["MJD1"], strict=True
+    ):
+        in_band = (freq_mhz >= low) & (freq_mhz <= high)
         if not bool(in_band.any()):
             continue
-        in_time = (mjd >= row["MJD0"]) & (mjd <= row["MJD1"]) if have_mjd else True
+        in_time = (mjd >= start) & (mjd <= end) if have_mjd else True
         new = new | (in_band & in_time)
     logger.info(f"Persistent RFI: flagged {float(new.mean()):.1%} of samples")
     return _or_flags(ds, new.transpose("time", "frequency"))

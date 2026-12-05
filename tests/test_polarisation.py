@@ -13,7 +13,7 @@ from test_calibration import FREQUENCY as FREQUENCY_CAL
 from test_calibration import SOURCE, make_cold_sky, make_scan
 
 from sdhdf import SDHDF
-from sdhdf.calibration import measure_noise_diode_flux
+from sdhdf.calibration import interpolate_to_frequency, measure_noise_diode_flux
 from sdhdf.polarisation import (
     add_polarisation_calibration,
     compute_ionospheric_rotation_measure,
@@ -309,6 +309,28 @@ def test_fit_rotation_measure():
     assert fit["rotation_measure"] == pytest.approx(-35.0, abs=0.05)
     assert fit["angle"] == pytest.approx(20.0, abs=0.2)
     assert fit["fraction"] == pytest.approx(0.05, rel=1e-2)
+
+
+def test_fit_rotation_measure_frequency_in_hz():
+    pytest.importorskip("rm_lite")
+    frequency = np.linspace(704.0, 4032.0, 800)
+    q, uu = _polarised(-35.0, 20.0, 0.05, 1400.0, frequency)
+    stokes = _source_stokes(q, uu, np.zeros_like(q), 0.0, frequency * 1e6)
+    stokes["frequency"].attrs["units"] = "Hz"
+    fit = fit_rotation_measure(stokes, 1400 * u.MHz)
+    assert fit["rotation_measure"] == pytest.approx(-35.0, abs=0.05)
+
+
+def test_interpolate_converts_frequency_units():
+    arr = xr.DataArray(
+        np.arange(5.0),
+        dims="frequency",
+        coords={
+            "frequency": ("frequency", [800.0, 900, 1000, 1100, 1200], {"units": "MHz"})
+        },
+    )
+    target = xr.DataArray([0.85, 1.15], dims="frequency", attrs={"units": "GHz"})
+    np.testing.assert_allclose(interpolate_to_frequency(arr, target), [0.5, 3.5])
 
 
 def test_fit_rotation_measure_needs_rm_lite(monkeypatch):

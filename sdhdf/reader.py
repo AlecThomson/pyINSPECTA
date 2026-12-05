@@ -14,7 +14,7 @@ import pandas as pd
 import xarray as xr
 from dask.array.core import normalize_chunks
 
-from sdhdf.attributes import decode_attrs, get_str_list
+from sdhdf.attributes import decode_attrs, get_str_list, parse_unit
 from sdhdf.constants import DATA_DIMS
 from sdhdf.definition import definition
 from sdhdf.logger import logger
@@ -255,13 +255,41 @@ def time_coordinates(
             attrs = {"units": table.units[col]} if col in table.units else {}
             coords[str(col)] = ("time", values, attrs)
     if "MJD" in frame.columns and "FRACTIONAL_MJD" in frame.columns:
-        mjd = frame["MJD"].to_numpy(dtype=float) + frame["FRACTIONAL_MJD"].to_numpy(
-            dtype=float
-        )
-        coords["time"] = ("time", mjd, {"units": "d"})
+        coords["time"] = ("time", mjd_from_columns(table, name), {"units": "d"})
     else:
         coords["time"] = ("time", np.arange(n_time, dtype=float))
     return coords
+
+
+def mjd_from_columns(table: SDHDFTable, name: str) -> np.ndarray:
+    """MJD in days from the ``MJD`` and ``FRACTIONAL_MJD`` columns, in their units.
+
+    Without a recorded unit, ``FRACTIONAL_MJD`` is taken as a fraction of a
+    day, which is what files store, although the definition supplement says
+    seconds. Values of a day or more are refused.
+
+    Args:
+        table (SDHDFTable): An observation_parameters table.
+        name (str): Name of the table, for messages.
+
+    Returns:
+        np.ndarray: MJD of each row.
+    """
+    frame = table.table
+    fraction_unit = parse_unit(table.units.get("FRACTIONAL_MJD"), default="d")
+    fraction_d = (frame["FRACTIONAL_MJD"].to_numpy(dtype=float) * fraction_unit).to(u.d)
+    if np.any(np.abs(fraction_d.value) >= 1):
+        msg = (
+            f"'{name}': FRACTIONAL_MJD reaches "
+            f"{np.nanmax(np.abs(fraction_d.value)):.4g} days in unit "
+            f"'{fraction_unit}'. It may be in seconds with no unit recorded."
+        )
+        raise ValueError(msg)
+    day_unit = parse_unit(table.units.get("MJD"), default="d")
+    mjd_d: np.ndarray = (
+        frame["MJD"].to_numpy(dtype=float) * day_unit + fraction_d
+    ).to_value(u.d)
+    return mjd_d
 
 
 def _integration_time_s(

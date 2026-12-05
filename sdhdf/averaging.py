@@ -33,15 +33,15 @@ def samples_per_width(ds: xr.Dataset, dim: str, width: Quantity) -> int:
     """
     if dim == "time" and "INTEGRATION_TIME" in ds.coords:
         integration_time = ds["INTEGRATION_TIME"]
-        step = float(np.median(integration_time)) * u.Unit(
-            integration_time.attrs.get("units", "s")
+        step = float(np.median(integration_time)) * parse_unit(
+            integration_time.attrs.get("units"), "s"
         )
     else:
         values = np.asarray(ds[dim], dtype=float)
         if values.size < 2:
             return 1
-        step = float(np.median(np.abs(np.diff(values)))) * u.Unit(
-            ds[dim].attrs.get("units", "MHz" if dim == "frequency" else "d")
+        step = float(np.median(np.abs(np.diff(values)))) * parse_unit(
+            ds[dim].attrs.get("units"), "MHz" if dim == "frequency" else "d"
         )
     n_samples = max(1, round(float((width / step).decompose())))
     logger.info(f"Averaging {n_samples} samples along '{dim}' for a width of {width}")
@@ -107,9 +107,13 @@ def average_coordinates(
     out = out.assign_coords(coords)
     if dim == "time" and {"MJD", "FRACTIONAL_MJD"} <= set(out.coords):
         mjd = np.asarray(out["time"], dtype=float)
+        attrs = out["FRACTIONAL_MJD"].attrs
+        fraction = ((mjd - np.floor(mjd)) * u.d).to_value(
+            parse_unit(attrs.get("units"), default="d")
+        )
         out = out.assign_coords(
             MJD=("time", np.floor(mjd).astype(np.int64), out["MJD"].attrs),
-            FRACTIONAL_MJD=("time", mjd - np.floor(mjd), out["FRACTIONAL_MJD"].attrs),
+            FRACTIONAL_MJD=("time", fraction, attrs),
         )
     return out
 

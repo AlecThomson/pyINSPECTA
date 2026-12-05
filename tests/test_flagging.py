@@ -37,6 +37,16 @@ def test_flags_only_overlapping_channels(band):
     assert not flags[:, freq < 829.5].any()
 
 
+def test_frequency_in_hz(band):
+    in_hz = band.assign_coords(
+        frequency=("frequency", band["frequency"].to_numpy() * 1e6, {"units": "Hz"})
+    )
+    expected = flagging.flag_persistent_rfi(band, _rfi(829.5, 831.0))["flags"]
+    out = flagging.flag_persistent_rfi(in_hz, _rfi(829.5, 831.0))["flags"]
+    assert bool(out.any())
+    np.testing.assert_array_equal(out.to_numpy(), expected.to_numpy())
+
+
 def test_receiver_and_telescope_selection(band):
     assert not flagging.flag_persistent_rfi(
         band, _rfi(829, 831, rcvr="MB"), receiver="UWL"

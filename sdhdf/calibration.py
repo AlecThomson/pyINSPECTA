@@ -29,6 +29,7 @@ from numpy.typing import NDArray
 from scipy.optimize import curve_fit
 
 from sdhdf import averaging
+from sdhdf.attributes import parse_unit
 from sdhdf.logger import logger
 from sdhdf.skymodel import SkyModel, Source
 
@@ -59,8 +60,8 @@ def _gaussian_with_baseline(
     return amplitude * _gaussian(x - centre, fwhm) + offset + slope * x
 
 
-def _frequency_unit(ds: xr.Dataset) -> u.UnitBase:
-    return u.Unit(ds["frequency"].attrs.get("units", "MHz"))
+def _frequency_unit(ds: xr.Dataset | xr.DataArray) -> u.UnitBase:
+    return parse_unit(ds["frequency"].attrs.get("units"), "MHz")
 
 
 def _pointing(ds: xr.Dataset) -> SkyCoord:
@@ -862,11 +863,17 @@ def _products_scale(auto: xr.DataArray, polarisations: xr.DataArray) -> xr.DataA
 def interpolate_to_frequency(
     arr: xr.DataArray, frequency: xr.DataArray
 ) -> xr.DataArray:
-    """Interpolate onto ``frequency``, holding the edge values for half a channel."""
+    """Interpolate onto ``frequency``, holding the edge values for half a channel.
+
+    ``frequency`` is converted to the units of ``arr``'s frequency axis.
+    """
     grid = np.asarray(arr["frequency"].to_numpy())
     half = 0.5 * float(np.median(np.abs(np.diff(grid))))
     low, high = grid.min(), grid.max()
-    target = np.asarray(frequency.to_numpy())
+    target = (
+        np.asarray(frequency.to_numpy())
+        * parse_unit(frequency.attrs.get("units"), "MHz")
+    ).to_value(_frequency_unit(arr))
     target = np.where((target < low) & (target >= low - half), low, target)
     target = np.where((target > high) & (target <= high + half), high, target)
     return arr.interp(frequency=target).assign_coords(frequency=frequency.to_numpy())
@@ -904,7 +911,7 @@ def compute_flux_scale(
     if unit == "Jy":
         return scale
     if unit == "K":
-        frequency_unit = u.Unit(solution["frequency"].attrs.get("units", "MHz"))
+        frequency_unit = _frequency_unit(solution)
         solid_angle = interpolate_to_frequency(solution["beam_solid_angle"], frequency)
         # Rayleigh-Jeans main-beam brightness temperature
         jy_to_k = (1 * u.Jy).to_value(

@@ -88,6 +88,22 @@ def test_time_average_metadata(band):
     assert out["UTC"].to_numpy()[0] in band["UTC"].to_numpy()
 
 
+def test_time_average_keeps_fractional_mjd_unit(band):
+    seconds = band.assign_coords(
+        FRACTIONAL_MJD=(
+            "time",
+            band["FRACTIONAL_MJD"].to_numpy() * 86400,
+            {"units": "s"},
+        )
+    )
+    out = averaging.average(seconds, time=2)
+    assert out["FRACTIONAL_MJD"].attrs["units"] == "s"
+    np.testing.assert_allclose(
+        out["MJD"].to_numpy() + out["FRACTIONAL_MJD"].to_numpy() / 86400,
+        out["time"].to_numpy(),
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "values", "expected"),
     [

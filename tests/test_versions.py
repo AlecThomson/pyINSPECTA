@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import astropy.units as u
+import h5py
 import numpy as np
+import pandas as pd
 import pytest
 from conftest import data_path
 
 from sdhdf import SDHDF
+from sdhdf.attributes import parse_unit
 from sdhdf.constants import DATA_DIMS
+from sdhdf.reader import mjd_from_columns
+from sdhdf.tables import SDHDFTable, column_units
 
 
 @pytest.mark.parametrize(
@@ -94,3 +100,30 @@ def test_lazy_arrays_pickle(test_file):
     ds = SDHDF.from_file(test_file).subbands[0].astronomy_dataset
     restored = pickle.loads(pickle.dumps(ds))
     np.testing.assert_array_equal(restored["data"].to_numpy(), ds["data"].to_numpy())
+
+
+def test_fractional_mjd_in_seconds():
+    table = SDHDFTable(
+        pd.DataFrame({"MJD": [60312, 60312], "FRACTIONAL_MJD": [31242.0, 31252.0]}),
+        units={"MJD": "days", "FRACTIONAL_MJD": "seconds"},
+    )
+    np.testing.assert_allclose(
+        mjd_from_columns(table, "test"), 60312 + np.array([31242.0, 31252.0]) / 86400
+    )
+
+
+def test_fractional_mjd_beyond_a_day_needs_a_unit():
+    table = SDHDFTable(
+        pd.DataFrame({"MJD": [60312], "FRACTIONAL_MJD": [31242.0]}),
+    )
+    with pytest.raises(ValueError, match="seconds"):
+        mjd_from_columns(table, "test")
+
+
+def test_written_mjd_has_units(tmp_path):
+    out = tmp_path / "out.hdf"
+    SDHDF.from_file(data_path("sdhdf_v3.0.hdf")).write(out)
+    with h5py.File(out) as h5:
+        units = column_units(h5["beam_0/band_SB0/metadata/observation_parameters"], {})
+    assert parse_unit(units["MJD"], "") == u.d
+    assert parse_unit(units["FRACTIONAL_MJD"], "") == u.d
