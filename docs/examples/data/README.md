@@ -31,8 +31,8 @@ lose up to about 1% of the cross-hand signal across 4 MHz channels, and 4 MHz
 channels are too coarse for the sigma-clip flagger. Process native-resolution
 data before averaging.
 
-`calibrators.toml` holds the most recent ATCA calibrator database model of
-PKS 0407-658, and the SPICE-RACS polarisation of PKS 0043-424 corrected to
+`calibrators.toml` holds the most recent ATCA calibrator database model and
+position of PKS 0407-658, and the SPICE-RACS polarisation of PKS 0043-424 corrected to
 local north and summed over the Parkes beam. SPICE-RACS gives peak-pixel
 polarisation and its lobe components are several ASKAP beams across, so the
 model's 15% fraction is an upper bound (Parkes measures about 9.5%). Its angle
