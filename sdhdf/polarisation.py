@@ -28,7 +28,7 @@ from numpy.typing import NDArray
 
 from sdhdf import calibration
 from sdhdf.attributes import parse_unit
-from sdhdf.averaging import mean_angle
+from sdhdf.averaging import mean_angle, samples_per_width
 from sdhdf.calibration import interpolate_to_frequency
 from sdhdf.logger import logger
 
@@ -340,18 +340,24 @@ def measure_source_stokes(
     )
 
 
-def measure_leakage(stokes: xr.Dataset) -> xr.DataArray:
+def measure_leakage(
+    stokes: xr.Dataset, width: int | Quantity | None = 64 * u.MHz, clip: float = 5.0
+) -> xr.DataArray:
     """Instrumental polarisation in the feed frame, from an unpolarised source.
 
     The leakage is fixed to the feed, so it is measured there: the source's
     Stokes parameters are rotated back by the parallactic and feed angles and
-    divided by Stokes I. Pass the result as ``leakage`` to
-    :func:`convert_to_stokes`, :func:`measure_source_stokes` or ``to_stokes``. It
-    should come from the same session as the data it corrects.
+    divided by Stokes I, then smoothed in frequency (:func:`smooth_leakage`).
+    Pass the result as ``leakage`` to :func:`convert_to_stokes`,
+    :func:`measure_source_stokes` or ``to_stokes``. It should come from the
+    same session as the data it corrects.
 
     Args:
         stokes (xr.Dataset): :func:`measure_source_stokes` of an unpolarised source,
             without a leakage correction.
+        width (int | Quantity, optional): See :func:`smooth_leakage`. None
+            keeps each channel's own value. Defaults to 64 MHz.
+        clip (float, optional): See :func:`smooth_leakage`. Defaults to 5.
 
     Returns:
         xr.DataArray: Fractional Q, U and V in the feed frame (polarisation,
@@ -372,9 +378,57 @@ def measure_leakage(stokes: xr.Dataset) -> xr.DataArray:
         ],
         dim=xr.DataArray(["Q", "U", "V"], dims="polarisation"),
     )
-    return leakage.transpose("polarisation", "frequency").assign_attrs(
+    leakage = leakage.transpose("polarisation", "frequency")
+    if width is not None:
+        leakage = smooth_leakage(leakage, width, clip)
+    return leakage.assign_attrs(
         source=stokes.attrs.get("source", ""), mjd=stokes.attrs.get("mjd")
     )
+
+
+def smooth_leakage(
+    leakage: xr.DataArray, width: int | Quantity = 64 * u.MHz, clip: float = 5.0
+) -> xr.DataArray:
+    """Running median of the leakage in frequency, without outliers or gaps.
+
+    Channels more than ``clip`` robust standard deviations from a first
+    running median (e.g. RFI) are dropped, the running median is taken again,
+    and channels left without a value are interpolated from their neighbours.
+
+    Args:
+        leakage (xr.DataArray): Leakage (polarisation, frequency).
+        width (int | Quantity, optional): Width of the running median, as a
+            number of channels or a frequency width. Defaults to 64 MHz.
+        clip (float, optional): Outlier threshold. Defaults to 5.
+
+    Returns:
+        xr.DataArray: The smoothed leakage, with a value in every channel.
+
+    Raises:
+        TypeError: If ``width`` is a plain float.
+    """
+    if isinstance(width, Quantity):
+        n = samples_per_width(leakage.to_dataset(name="leakage"), "frequency", width)
+    elif isinstance(width, int | np.integer):
+        n = int(width)
+    else:
+        msg = f"width must be a number of channels (int) or a Quantity, got {width!r}"
+        raise TypeError(msg)
+
+    def running_median(values: xr.DataArray) -> xr.DataArray:
+        return values.rolling(frequency=n, center=True, min_periods=1).median()
+
+    residual = leakage - running_median(leakage)
+    sigma = 1.4826 * abs(residual).median("frequency")
+    smoothed = running_median(leakage.where(abs(residual) <= clip * sigma))
+    frequency = smoothed["frequency"].to_numpy()
+    filled = [
+        np.interp(frequency, frequency[np.isfinite(row)], row[np.isfinite(row)])
+        if np.isfinite(row).any()
+        else row
+        for row in smoothed.transpose("polarisation", "frequency").to_numpy()
+    ]
+    return smoothed.transpose("polarisation", "frequency").copy(data=np.array(filled))
 
 
 def _rm_synthesis_peak(

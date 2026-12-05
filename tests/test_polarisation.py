@@ -25,6 +25,7 @@ from sdhdf.polarisation import (
     measure_source_stokes,
     measure_xy_phase,
     remove_faraday_rotation,
+    smooth_leakage,
 )
 from sdhdf.sdhdf import Beam, SubBand
 from sdhdf.skymodel import (
@@ -534,3 +535,31 @@ def test_angle_offsets_warn_without_coverage(caplog):
     table = measure_angle_offsets([stokes], SkyModel((source,)), [0.0])
     assert table.empty
     assert "covers the measured frequencies" in caplog.text
+
+
+def test_smooth_leakage():
+    # A slowly varying leakage with noise, RFI and flagged channels
+    frequency = np.arange(704.0, 1728.0, 4.0)
+    truth = 0.005 + 0.002 * np.sin(frequency / 300)
+    rng = np.random.default_rng(2)
+    measured = np.tile(truth, (3, 1)) + rng.normal(0, 0.002, (3, frequency.size))
+    measured[:, 100] = 0.07  # RFI
+    measured[:, 150:170] = np.nan  # flagged
+    measured[:, :3] = np.nan  # flagged at the band edge
+    leakage = xr.DataArray(
+        measured,
+        dims=("polarisation", "frequency"),
+        coords={"polarisation": ["Q", "U", "V"], "frequency": frequency},
+        attrs={"source": "a"},
+    )
+    smoothed = smooth_leakage(leakage, 64 * u.MHz)
+    assert np.isfinite(smoothed).all()
+    error = np.abs(smoothed.to_numpy() - truth)
+    # Noise of 0.2% per channel, so about 0.06% after a median of 16
+    assert np.median(error) < 5e-4
+    assert error.max() < 3e-3
+    assert error[:, 100].max() < 2e-3  # the RFI is gone
+    assert smoothed.attrs == leakage.attrs
+    np.testing.assert_allclose(smooth_leakage(leakage, 16), smoothed)
+    with pytest.raises(TypeError, match="number of channels"):
+        smooth_leakage(leakage, 16.0)  # ty: ignore[invalid-argument-type]
