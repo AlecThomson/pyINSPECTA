@@ -10,6 +10,7 @@ their own gain. Data are corrected for the dish gain at each elevation.
 
 from __future__ import annotations
 
+import itertools
 import sys
 import warnings
 from collections.abc import Sequence
@@ -306,6 +307,99 @@ def measure_cross_scan_peak(first: xr.Dataset, second: xr.Dataset) -> xr.Dataset
         },
         attrs={"mjd": 0.5 * (first.attrs["mjd"] + second.attrs["mjd"])},
     )
+
+
+def measure_count_scale(
+    astronomy: xr.Dataset,
+    calibrator: xr.Dataset,
+    duty_cycle: float = 0.5,
+    n_integrations: int = 8,
+) -> float:
+    """Ratio of astronomy to calibrator counts in the same channels and time.
+
+    Both record the same signal, so the ratio is 1 when they share a count
+    scale. Flux calibration subtracts the diode, measured in calibrator counts,
+    from the astronomy counts, which needs that. The first ``n_integrations``
+    of the calibrator data are compared with the astronomy integrations over
+    the same time, on the coarser of the two channel grids, for AA and BB.
+
+    Args:
+        astronomy (xr.Dataset): Astronomy dataset, in counts.
+        calibrator (xr.Dataset): Calibrator dataset of the same band.
+        duty_cycle (float, optional): Fraction of time the diode is on.
+            Defaults to 0.5.
+        n_integrations (int, optional): Calibrator integrations to use.
+            Defaults to 8.
+
+    Returns:
+        float: Median ratio over channels and AA and BB, or NaN if the two
+        share no unflagged channels.
+    """
+    autos = [
+        p
+        for p in ("AA", "BB")
+        if p in astronomy["polarisation"] and p in calibrator["polarisation"]
+    ]
+    if not autos:
+        return float("nan")
+    cal = calibrator.isel(time=slice(0, n_integrations))
+    on, off = (cal[v].isel(bin=0).sel(polarisation=autos) for v in ("on", "off"))
+    level = (off + duty_cycle * (on - off)).where(~cal["flags"]).median("time")
+
+    times = cal["time"].to_numpy().astype(float)
+    pad = np.ptp(times) / max(times.size - 1, 1) / 2
+    astro_times = astronomy["time"].to_numpy().astype(float)
+    inside = np.flatnonzero(
+        (astro_times >= times.min() - pad) & (astro_times <= times.max() + pad)
+    )
+    if inside.size == 0:
+        inside = np.array([np.argmin(np.abs(astro_times - times.mean()))])
+    ast = astronomy.isel(time=inside)
+    sky = ast["data"].isel(bin=0).sel(polarisation=autos).where(~ast["flags"])
+    sky = sky.median("time")
+
+    unit = _frequency_unit(astronomy)
+    sky_frequency = sky["frequency"].to_numpy().astype(float)
+    cal_frequency = (
+        level["frequency"].to_numpy().astype(float) * _frequency_unit(calibrator)
+    ).to_value(unit)
+    sky_values = sky.transpose("polarisation", "frequency").to_numpy()
+    cal_values = level.transpose("polarisation", "frequency").to_numpy()
+    if measure_channel_width(calibrator).to_value(unit) >= measure_channel_width(
+        astronomy
+    ).to_value(unit):
+        ratio = _mean_in_channels(sky_values, sky_frequency, cal_frequency) / cal_values
+    else:
+        ratio = sky_values / _mean_in_channels(cal_values, cal_frequency, sky_frequency)
+    if not np.isfinite(ratio).any():
+        return float("nan")
+    return float(np.nanmedian(ratio))
+
+
+def _mean_in_channels(
+    values: NDArray[np.float64],
+    frequency: NDArray[np.float64],
+    centres: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Mean of ``values`` (..., frequency) within each channel centred on ``centres``."""
+    order = np.argsort(centres)
+    ascending = centres[order]
+    half = (ascending[1] - ascending[0]) / 2 if centres.size > 1 else np.inf
+    edges = np.concatenate(
+        [
+            [ascending[0] - half],
+            (ascending[1:] + ascending[:-1]) / 2,
+            [ascending[-1] + half],
+        ]
+    )
+    out = np.full((*values.shape[:-1], centres.size), np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # channels with no data
+        for i, (low, high) in enumerate(itertools.pairwise(edges)):
+            inside = (frequency >= low) & (frequency < high)
+            if inside.any():
+                out[..., order[i]] = np.nanmean(values[..., inside], axis=-1)
+    return out
 
 
 def measure_noise_diode_counts(calibrator: xr.Dataset) -> xr.DataArray:

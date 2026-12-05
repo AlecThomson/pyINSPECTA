@@ -632,6 +632,30 @@ class SDHDF:
             self, metadata=self.metadata.with_history(process, description, arguments)
         )
 
+    def measure_count_scale(self, duty_cycle: float | None = None) -> float:
+        """Median over bands of the astronomy to calibrator count ratio.
+
+        See :func:`sdhdf.calibration.measure_count_scale`.
+
+        Args:
+            duty_cycle (float, optional): Fraction of time the diode is on.
+                Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
+
+        Returns:
+            float: The median ratio, or NaN if no band has calibrator data.
+        """
+        if duty_cycle is None:
+            duty_cycle = self.metadata.diode_duty_cycle
+        ratios = [
+            calibration.measure_count_scale(
+                sb.astronomy_dataset, sb.calibrator_dataset, duty_cycle
+            )
+            for sb in self.subbands
+            if sb.calibrator_dataset is not None and "on" in sb.calibrator_dataset
+        ]
+        finite = [r for r in ratios if np.isfinite(r)]
+        return float(np.median(finite)) if finite else float("nan")
+
     def calibrate(
         self,
         solutions: Mapping[tuple[str, str], xr.Dataset],
@@ -668,6 +692,20 @@ class SDHDF:
             raise KeyError(msg)
         if duty_cycle is None:
             duty_cycle = self.metadata.diode_duty_cycle
+        count_scale = (
+            float("nan") if diode is False else self.measure_count_scale(duty_cycle)
+        )
+        if abs(count_scale - 1) > 0.1:
+            steps = list(
+                dict.fromkeys(self.history.get("PROCESS", pd.Series()).astype(str))
+            )
+            logger.warning(
+                f"Astronomy counts are {count_scale:.3g} times the calibrator counts "
+                "(median over bands), where they should be equal. Calibration "
+                "subtracts the diode, measured in calibrator counts, from the "
+                "astronomy counts, so the result will be wrong. The file records "
+                f"these processing steps: {', '.join(steps) or 'none'}."
+            )
         calibrated = self.map_subbands(
             lambda sb: sb.calibrate(
                 solutions[(sb.beam_label, sb.label)],
@@ -698,6 +736,7 @@ class SDHDF:
                 "unit": unit,
                 "diode": str(diode),
                 "duty_cycle": f"{duty_cycle:.4g}",
+                "count_scale": f"{count_scale:.4g}",
                 "calibrator": ", ".join(sorted({a["calibrator"] for a in used})),
                 "flux_reference": ", ".join(
                     sorted({a["flux_reference"] for a in used})

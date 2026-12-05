@@ -270,6 +270,64 @@ def test_calibrate_uses_file_duty_cycle():
     )
 
 
+def _sky_like(cold, scale, duty_cycle=0.5):
+    """Astronomy data on 0.5 MHz channels, ``scale`` times the calibrator level."""
+    level = (cold["off"] + duty_cycle * (cold["on"] - cold["off"])).isel(bin=0)
+    frequency = np.arange(1344.25, 1472, 0.5)
+    data = scale * level.interp(
+        frequency=frequency, kwargs={"fill_value": "extrapolate"}
+    )
+    shape = (cold.sizes["time"], frequency.size)
+    return xr.Dataset(
+        {
+            "data": (
+                ("time", "polarisation", "frequency", "bin"),
+                data.to_numpy()[..., None],
+            ),
+            "flags": (("time", "frequency"), np.zeros(shape, bool)),
+            "weights": (("time", "frequency"), np.ones(shape)),
+        },
+        coords={
+            "time": cold["time"].to_numpy(),
+            "polarisation": cold["polarisation"].to_numpy(),
+            "frequency": ("frequency", frequency, {"units": "MHz"}),
+            "ELEVATION_ANGLE": ("time", np.full(cold.sizes["time"], 60.0)),
+        },
+    )
+
+
+@pytest.mark.parametrize("scale", [1.0, 3.0, 0.002])
+def test_measure_count_scale(scale):
+    cold = make_cold_sky()
+    sky = _sky_like(cold, scale)
+    # Flagged RFI in the astronomy data is left out
+    sky["data"][:, :, 20:30] += 1e6
+    sky["flags"][:, 20:30] = True
+    # The calibrator's frequencies in GHz are compared in the same unit
+    cold_ghz = cold.assign_coords(
+        frequency=("frequency", cold["frequency"].to_numpy() / 1e3, {"units": "GHz"})
+    )
+    assert calibration.measure_count_scale(sky, cold_ghz) == pytest.approx(scale)
+
+
+def test_count_scale_of_v2_file():
+    # The bundled 2.0 file's calibrator counts are hundreds of times its astronomy counts
+    assert SDHDF.from_file(data_path("sdhdf_v2.0.hdf")).measure_count_scale() < 0.01
+
+
+@pytest.mark.parametrize(("scale", "warns"), [(1.0, False), (0.01, True)])
+def test_calibrate_warns_when_count_scales_differ(scale, warns, caplog):
+    cold = make_cold_sky()
+    sky = _sky_like(cold, scale)
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    sdhdf = SDHDF(metadata, [Beam("beam_0", [SubBand("band_0", "beam_0", sky, cold)])])
+    calibrated = sdhdf.calibrate({("beam_0", "band_0"): _solution()})
+    assert ("calibrator counts" in caplog.text) == warns
+    assert f'"count_scale": "{scale:.4g}"' in " ".join(
+        calibrated.history.iloc[-1].to_numpy().astype(str)
+    )
+
+
 def test_apply_flux_calibration_kelvin():
     solution = _solution()
     jy = calibration.apply_flux_calibration(_target(), solution)["data"]
