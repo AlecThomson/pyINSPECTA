@@ -15,7 +15,7 @@ from conftest import data_path
 
 from sdhdf import SDHDF, averaging, calibration
 from sdhdf.sdhdf import Beam, SubBand
-from sdhdf.skymodel import FluxModel, Source
+from sdhdf.skymodel import FluxModel, SkyModel, Source
 
 
 def synthetic_source() -> Source:
@@ -376,6 +376,29 @@ def test_count_scale_with_astronomy_coarser_than_calibrator():
         astronomy = averaging.average(band.astronomy_dataset, frequency=5)
         scale = calibration.measure_count_scale(astronomy, band.calibrator_dataset)
         assert scale == pytest.approx(1, abs=0.02)
+
+
+def test_flux_scale_agrees_between_calibrators():
+    # PKS 0407-658 (ATCA model) and PKS 1934-638 (Reynolds 1994), 10.5 h apart,
+    # must give the same noise diode flux density
+    examples = Path(__file__).parents[1] / "docs" / "examples" / "data"
+    sky = SkyModel.builtin().with_sources(
+        *SkyModel.from_file(examples / "calibrators.toml").sources
+    )
+    diode = []
+    for names in (
+        ("230728_211255", "230728_211548", "230728_211848"),
+        ("230729_075042", "230729_075332", "230729_074800"),
+    ):
+        first, second, track = (
+            SDHDF.from_file(data_path(f"uwl_{name}.join.hdf")) for name in names
+        )
+        solutions = calibration.solve_flux_scales(
+            first, second, cold_sky=track, sky=sky
+        )
+        flux = solutions[("beam_0", "band_006")]["noise_diode"]
+        diode.append(flux.sel(polarisation=["AA", "BB"]).sum("polarisation"))
+    assert float((diode[0] / diode[1]).median()) == pytest.approx(1, abs=0.02)
 
 
 def test_zoom_band_matched_across_files():
