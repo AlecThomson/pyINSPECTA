@@ -634,6 +634,27 @@ class SDHDF:
     def history(self) -> pd.DataFrame:
         return self.metadata.history.table
 
+    def find_band_covering(self, band: SubBand) -> SubBand:
+        """The band of ``band``'s beam here that covers most of its channels.
+
+        Args:
+            band (SubBand): A band, usually of another file.
+
+        Returns:
+            SubBand: The matching band of this file.
+
+        Raises:
+            KeyError: If no band covers any of its channels.
+        """
+        candidates = self[band.beam_label].subbands
+        index = calibration.find_covering(
+            band.astronomy_dataset["frequency"],
+            [sb.astronomy_dataset["frequency"] for sb in candidates],
+            f"{band.beam_label}/{band.label}",
+            f"'{self.filename.name}'" if self.filename else "the other file",
+        )
+        return candidates[index]
+
     def map_subbands(self, func: Callable[[SubBand], SubBand]) -> SDHDF:
         """Copy with ``func`` applied to every band of every beam."""
         beams = [
@@ -687,7 +708,9 @@ class SDHDF:
 
         Args:
             solutions (Mapping): Solution for each (beam label, band label),
-                e.g. from :func:`sdhdf.calibration.solve_flux_scales`.
+                e.g. from :func:`sdhdf.calibration.solve_flux_scales`. Each
+                band uses the solution of its beam that covers most of its
+                channels (:func:`sdhdf.calibration.select_solution`).
             unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
@@ -698,16 +721,12 @@ class SDHDF:
             SDHDF: The calibrated copy.
 
         Raises:
-            KeyError: If a band has no solution.
+            KeyError: If no solution covers a band.
         """
-        missing = [
-            (sb.beam_label, sb.label)
+        matched = {
+            (sb.beam_label, sb.label): calibration.select_solution(solutions, sb)
             for sb in self.subbands
-            if (sb.beam_label, sb.label) not in solutions
-        ]
-        if missing:
-            msg = f"No solution for {missing}"
-            raise KeyError(msg)
+        }
         if duty_cycle is None:
             duty_cycle = self.metadata.diode_duty_cycle
         count_scale = (
@@ -726,18 +745,16 @@ class SDHDF:
             )
         calibrated = self.map_subbands(
             lambda sb: sb.calibrate(
-                solutions[(sb.beam_label, sb.label)],
+                matched[(sb.beam_label, sb.label)],
                 unit=unit,
                 duty_cycle=duty_cycle,
                 diode=diode,
             )
         )
-        used = [solutions[(sb.beam_label, sb.label)].attrs for sb in self.subbands]
+        used = [solution.attrs for solution in matched.values()]
         curve_dates = {
             solution["relative_gain"].attrs.get("curve_date", "unknown")
-            for solution in (
-                solutions[(sb.beam_label, sb.label)] for sb in self.subbands
-            )
+            for solution in matched.values()
             if "relative_gain" in solution
         }
         transferred = sorted(
@@ -782,7 +799,8 @@ class SDHDF:
 
         Args:
             solutions (Mapping): Solution for each (beam label, band label),
-                with the diode ``counts``.
+                with the diode ``counts``, matched to bands as in
+                :meth:`calibrate`.
             feed_angle (Quantity, optional): Position angle of receptor A from
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
@@ -798,7 +816,7 @@ class SDHDF:
         """
         stokes = self.map_subbands(
             lambda sb: sb.to_stokes(
-                solutions[(sb.beam_label, sb.label)],
+                calibration.select_solution(solutions, sb),
                 feed_angle,
                 diode,
                 leakage,

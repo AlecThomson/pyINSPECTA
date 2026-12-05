@@ -13,7 +13,7 @@ from __future__ import annotations
 import itertools
 import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -40,7 +40,7 @@ else:  # pragma: no cover
     import tomli as tomllib
 
 if TYPE_CHECKING:
-    from sdhdf.sdhdf import SDHDF
+    from sdhdf.sdhdf import SDHDF, SubBand
 
 
 def _gaussian(
@@ -772,12 +772,12 @@ def solve_flux_scales(
     solutions = {}
     for first in first_scan.subbands:
         key = (first.beam_label, first.label)
-        second = second_scan[first.beam_label][first.label]
+        second = second_scan.find_band_covering(first)
         solution = solve_flux_scale(
             first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
         )
         if cold_sky is not None:
-            calibrator = cold_sky[first.beam_label][first.label].calibrator_dataset
+            calibrator = cold_sky.find_band_covering(first).calibrator_dataset
             if calibrator is None:
                 msg = f"No calibrator data in the cold-sky pointing for {key}"
                 raise ValueError(msg)
@@ -971,6 +971,79 @@ def interpolate_to_frequency(
     target = np.where((target < low) & (target >= low - half), low, target)
     target = np.where((target > high) & (target <= high + half), high, target)
     return arr.interp(frequency=target).assign_coords(frequency=frequency.to_numpy())
+
+
+def _covered_channels(frequency: xr.DataArray, axis: xr.DataArray) -> NDArray[np.bool_]:
+    """Channels of ``frequency`` within ``axis``, allowing the half channel held at its edges."""
+    grid = np.asarray(axis.to_numpy(), dtype=float)
+    half = 0.5 * float(np.median(np.abs(np.diff(grid)))) if grid.size > 1 else 0.0
+    target = (
+        np.asarray(frequency.to_numpy())
+        * parse_unit(frequency.attrs.get("units"), "MHz")
+    ).to_value(parse_unit(axis.attrs.get("units"), "MHz"))
+    covered: NDArray[np.bool_] = (target >= grid.min() - half) & (
+        target <= grid.max() + half
+    )
+    return covered
+
+
+def find_covering(
+    frequency: xr.DataArray, axes: Sequence[xr.DataArray], name: str, among: str
+) -> int:
+    """Index of the frequency axis that covers most channels of ``frequency``.
+
+    Band labels differ between files (ATOA products renumber bands), so bands
+    and their solutions are matched by frequency. Channels the best axis does
+    not cover will be NaN, and are reported.
+
+    Args:
+        frequency (xr.DataArray): Channel frequencies of the band to match.
+        axes (Sequence): Frequency axis of each candidate, in any unit.
+        name (str): The band to match, for messages.
+        among (str): What the candidates are, for messages.
+
+    Returns:
+        int: Index of the best candidate.
+
+    Raises:
+        KeyError: If no candidate covers any of the channels.
+    """
+    counts = [int(_covered_channels(frequency, axis).sum()) for axis in axes]
+    if not any(counts):
+        msg = f"No band in {among} covers {name}"
+        raise KeyError(msg)
+    best = int(np.argmax(counts))
+    if counts[best] < frequency.size:
+        logger.warning(
+            f"{frequency.size - counts[best]} of {frequency.size} channels of "
+            f"{name} are not covered by {among} and will be NaN"
+        )
+    return best
+
+
+def select_solution(
+    solutions: Mapping[tuple[str, str], xr.Dataset], band: SubBand
+) -> xr.Dataset:
+    """The solution of ``band``'s beam that covers most of its channels.
+
+    Args:
+        solutions (Mapping): Solution for each (beam label, band label).
+        band (SubBand): The band to calibrate.
+
+    Returns:
+        xr.Dataset: The matching solution.
+
+    Raises:
+        KeyError: If no solution covers any of the band's channels.
+    """
+    candidates = [s for (beam, _), s in solutions.items() if beam == band.beam_label]
+    index = find_covering(
+        band.astronomy_dataset["frequency"],
+        [s["frequency"] for s in candidates],
+        f"{band.beam_label}/{band.label}",
+        "the solutions",
+    )
+    return candidates[index]
 
 
 def compute_flux_scale(

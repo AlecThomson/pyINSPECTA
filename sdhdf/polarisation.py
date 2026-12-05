@@ -276,11 +276,11 @@ def measure_source_stokes(
     duty_cycle = first.metadata.diode_duty_cycle
     bands = []
     for band in first.beams[0].subbands:
-        key = (band.beam_label, band.label)
-        arms = [band, second[band.beam_label][band.label]]
+        solution = calibration.select_solution(solutions, band)
+        arms = [band, second.find_band_covering(band)]
         calibrated = [
             arm.calibrate(
-                solutions[key],
+                solution,
                 duty_cycle=duty_cycle,
                 diode=diode,
             )
@@ -292,10 +292,10 @@ def measure_source_stokes(
         ]
         peak = calibration.measure_cross_scan_peak(*fits)
         counts = calibration.select_diode_counts(
-            band.calibrator_dataset, solutions[key], diode
+            band.calibrator_dataset, solution, diode
         )
         phase = measure_xy_phase(
-            solutions[key]["counts"] if counts is None else counts, peak["frequency"]
+            solution["counts"] if counts is None else counts, peak["frequency"]
         )
         datasets = [arm.astronomy_dataset for arm in calibrated]
         arm_angles = u.Quantity(

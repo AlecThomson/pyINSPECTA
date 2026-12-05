@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -737,9 +738,9 @@ def test_find_cross_scans():
     assert names == [("ra1", "dec1"), ("ra3", "dec2")]
 
 
-def _sdhdf(ds):
+def _sdhdf(ds, label="band_0"):
     metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
-    band = SubBand("band_0", "beam_0", ds)
+    band = SubBand(label, "beam_0", ds)
     return SDHDF(metadata, [Beam("beam_0", [band])])
 
 
@@ -756,8 +757,80 @@ def test_calibrate_sdhdf():
     assert data.sel(polarisation="AA").to_numpy() == pytest.approx(11.5, rel=5e-3)
     last = calibrated.history.iloc[-1]
     assert "sdhdf.calibrate" in last.to_numpy().astype(str)
-    with pytest.raises(KeyError, match="No solution"):
+    with pytest.raises(KeyError, match="No band in the solutions covers"):
         _sdhdf(_target()).calibrate({})
+
+
+def test_solutions_are_matched_by_frequency(caplog):
+    solution = _solution()
+    expected = _sdhdf(_target()).calibrate({("beam_0", "band_0"): solution})
+    # ATOA products renumber bands, so a label can name other frequencies
+    elsewhere = solution.assign_coords(frequency=solution["frequency"] + 1000)
+    relabelled = {("beam_0", "band_0"): elsewhere, ("beam_0", "band_006"): solution}
+    calibrated = _sdhdf(_target()).calibrate(relabelled)
+    xr.testing.assert_identical(
+        calibrated["beam_0"]["band_0"].astronomy_dataset,
+        expected["beam_0"]["band_0"].astronomy_dataset,
+    )
+    assert "not covered" not in caplog.text
+    in_ghz = solution.assign_coords(
+        frequency=(
+            "frequency",
+            solution["frequency"].to_numpy() / 1e3,
+            {"units": "GHz"},
+        )
+    )
+    assert (
+        calibration.select_solution(
+            {("beam_0", "band_1"): in_ghz}, _sdhdf(_target())["beam_0"]["band_0"]
+        )
+        is in_ghz
+    )
+    with pytest.raises(KeyError, match="No band in the solutions covers beam_0/band_0"):
+        _sdhdf(_target()).calibrate({("beam_0", "band_0"): elsewhere})
+
+
+def test_partly_covered_band_is_reported(caplog):
+    solution = _solution().sel(frequency=slice(None, 1400))
+    calibrated = _sdhdf(_target()).calibrate({("beam_0", "band_0"): solution})
+    assert "of 256 channels of beam_0/band_0 are not covered by the solutions" in (
+        caplog.text
+    )
+    data = calibrated["beam_0"]["band_0"].astronomy_dataset["data"]
+    assert np.isnan(data.sel(frequency=slice(1401, None))).all()
+    assert np.isfinite(data.sel(frequency=slice(None, 1399))).all()
+
+
+def test_scan_arms_are_matched_by_frequency():
+    first = _sdhdf(make_scan((1.0, 0.0)))
+    second = make_scan((0.0, 1.0), seed=2)
+    other = second.assign_coords(frequency=second["frequency"] + 1000)
+    relabelled = SDHDF(
+        first.metadata,
+        [
+            Beam(
+                "beam_0",
+                [
+                    SubBand("band_0", "beam_0", other),
+                    SubBand("band_1", "beam_0", second),
+                ],
+            )
+        ],
+    )
+    solutions = calibration.solve_flux_scales(
+        first, relabelled, synthetic_source(), cold_sky=None
+    )
+    expected = calibration.solve_flux_scales(
+        first, _sdhdf(second), synthetic_source(), cold_sky=None
+    )
+    xr.testing.assert_identical(
+        solutions[("beam_0", "band_0")], expected[("beam_0", "band_0")]
+    )
+    assert relabelled.find_band_covering(first["beam_0"]["band_0"]).label == "band_1"
+    with pytest.raises(KeyError, match="No band in 'x.hdf' covers beam_0/band_0"):
+        replace(_sdhdf(other), filename=Path("x.hdf")).find_band_covering(
+            first["beam_0"]["band_0"]
+        )
 
 
 def test_solution_netcdf_roundtrip(tmp_path):
