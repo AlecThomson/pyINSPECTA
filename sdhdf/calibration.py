@@ -1405,11 +1405,9 @@ def measure_system_power(
             signal = measure_diode_signal(sb.calibrator_dataset)
             diode_on = is_diode_on(signal)
             if diode_on:
-                diode = dict(
-                    zip(
-                        ("AA", "BB"), signal["counts"].to_numpy().tolist(), strict=False
-                    )
-                )
+                # Swapped on and off bins flip the sign, not the size
+                counts = np.abs(signal["counts"].to_numpy())
+                diode = dict(zip(("AA", "BB"), counts.tolist(), strict=True))
         row: dict[str, object] = {
             "file": name,
             "mjd": start,

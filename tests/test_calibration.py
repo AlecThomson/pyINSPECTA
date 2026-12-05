@@ -683,6 +683,14 @@ def test_system_power_from_the_diode():
     assert table["AA_step"].iloc[2] == pytest.approx(0.5, rel=1e-6)
     assert table["gain_step"].tolist() == [False, False, True]
 
+    # Swapped on and off bins in one observation are not a gain step
+    swapped = _observation("b", 61061.01, 100.0, diode=True)
+    cal = swapped.subbands[0].calibrator_dataset
+    swapped.subbands[0].calibrator_dataset = cal.assign(on=cal["off"], off=cal["on"])
+    table = calibration.measure_system_power([observations[0], swapped])
+    assert table["AA_step"].iloc[1] == pytest.approx(1.0, rel=1e-2)
+    assert not table["gain_step"].iloc[1]
+
     # Total power alone takes the brighter sky for a gain step
     without = [
         _observation("a", 61061.0, 100.0),
