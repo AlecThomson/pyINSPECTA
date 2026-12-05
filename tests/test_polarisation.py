@@ -20,13 +20,19 @@ from sdhdf.polarisation import (
     convert_to_stokes,
     fit_rotation_measure,
     measure_angle_offsets,
+    measure_channel_angle_offsets,
     measure_leakage,
     measure_source_stokes,
     measure_xy_phase,
     remove_faraday_rotation,
 )
 from sdhdf.sdhdf import Beam, SubBand
-from sdhdf.skymodel import PolarisationModel, SkyModel, Source
+from sdhdf.skymodel import (
+    PolarisationModel,
+    SkyModel,
+    Source,
+    TabulatedPolarisation,
+)
 from sdhdf.writer import band_parameters_row
 
 FREQUENCY = np.array([1400.0, 1401.0, 1402.0])
@@ -300,7 +306,6 @@ def test_fit_rotation_measure_needs_rm_lite(monkeypatch):
 
 
 def test_angle_offsets(fake_spinifex, monkeypatch):
-    pytest.importorskip("rm_lite")
     # Two sources with known polarisation, measured with a 4 deg angle error
     # and a -2 rad/m2 ionosphere
     frequency = np.linspace(704.0, 4032.0, 800)
@@ -309,8 +314,10 @@ def test_angle_offsets(fake_spinifex, monkeypatch):
         source = Source(
             name,
             SkyCoord(0, 0, unit="deg"),
-            polarisation=PolarisationModel(
-                943.5 * u.MHz, 0.05, angle * u.deg, rm * u.rad / u.m**2
+            polarisation=(
+                PolarisationModel(
+                    943.5 * u.MHz, 0.05, angle * u.deg, rm * u.rad / u.m**2
+                ),
             ),
         )
         q, uu = _polarised(rm - 2.0, angle, 0.05, 943.5, frequency, offset_deg=4.0)
@@ -328,8 +335,14 @@ def test_angle_offsets(fake_spinifex, monkeypatch):
         )
     sky = SkyModel(tuple(sources))
     table = measure_angle_offsets(measurements, sky, [-2.0, -2.0])
-    np.testing.assert_allclose(table["offset"], 4.0, atol=0.2)
-    np.testing.assert_allclose(table["rotation_measure"], [10.0, -50.0], atol=0.05)
+    np.testing.assert_allclose(table["offset"], 4.0, atol=1e-6)
+    np.testing.assert_allclose(table["residual_rotation_measure"], 0.0, atol=1e-6)
+    np.testing.assert_allclose(table["fraction"], 0.05)
+    assert (table["channels"] == len(frequency)).all()
+
+    # An ionosphere 0.5 rad/m2 too weak shows as a residual rotation measure
+    weak = measure_angle_offsets(measurements, sky, [-1.5, -1.5])
+    np.testing.assert_allclose(weak["residual_rotation_measure"], -0.5, atol=1e-6)
 
     # Without ionospheric rotation measures they come from spinifex
     monkeypatch.setattr(EarthLocation, "of_site", lambda _name: PARKES)
@@ -446,3 +459,66 @@ def test_source_stokes_angles_across_the_wrap():
         straight["stokes"],
         atol=1e-3 * float(abs(straight["stokes"]).max()),
     )
+
+
+def test_angle_offsets_per_model_and_channel():
+    # A source with a recent L-band model and an older tabulated one at higher
+    # frequencies, as for 3C138 (TL24 and PB13)
+    lband = PolarisationModel(
+        1400 * u.MHz,
+        0.077,
+        -15.1 * u.deg,
+        -2.4 * u.rad / u.m**2,
+        "L band",
+        fraction_index=-0.83,
+        frequency_range=(880 * u.MHz, 1680 * u.MHz),
+        mjd=59090,
+    )
+    table = TabulatedPolarisation(
+        [1050.0, 1450.0, 1950.0, 2950.0, 4500.0] * u.MHz,
+        (0.056, 0.075, 0.09, 0.107, 0.1),
+        [-14.0, -11.0, -10.0, -10.0, -11.0] * u.deg,
+        mjd=55545,
+        reference="table",
+    )
+    source = Source("3C138", SkyCoord(0, 0, unit="deg"), polarisation=(lband, table))
+    frequency = np.linspace(704.0, 4032.0, 400)
+    chosen = source.choose_polarisation_models(frequency * u.MHz, mjd=60000)
+    truth = np.full(frequency.shape, np.nan)
+    for index, model in enumerate(source.polarisation):
+        here = chosen == index
+        truth[here] = model.angle_at(frequency[here] * u.MHz).to_value(u.deg)
+    chi = np.deg2rad(truth + 4.0)
+    rng = np.random.default_rng(1)
+    q = 0.08 * np.cos(2 * chi) + rng.normal(0, 1e-4, chi.shape)
+    uu = 0.08 * np.sin(2 * chi) + rng.normal(0, 1e-4, chi.shape)
+    q[np.argmin(np.abs(frequency - 1400))] = 0.5  # RFI
+    stokes = _source_stokes(q, uu, np.zeros_like(q), 0.0, frequency).assign_attrs(
+        source="3C138"
+    )
+    channels = measure_channel_angle_offsets(stokes, source, 0.0)
+    assert np.isnan(channels["offset"].where(channels["model"] < 0)).all()
+    result = measure_angle_offsets([stokes], SkyModel((source,)), [0.0])
+    assert result["reference"].tolist() == ["L band", "table"]
+    np.testing.assert_allclose(result["offset"], 4.0, atol=0.05)
+    np.testing.assert_allclose(result["minimum_frequency"].iloc[0], 880, atol=10)
+    np.testing.assert_allclose(result["minimum_frequency"].iloc[1], 1680, atol=10)
+    np.testing.assert_allclose(result["maximum_frequency"].iloc[1], 4032)
+    assert result["channels"].iloc[0] == (chosen == 0).sum() - 1  # RFI clipped
+
+
+def test_angle_offsets_warn_without_coverage(caplog):
+    model = PolarisationModel(
+        943.5 * u.MHz,
+        0.1,
+        0 * u.deg,
+        0 * u.rad / u.m**2,
+        frequency_range=(744 * u.MHz, 1032 * u.MHz),
+    )
+    source = Source("a", SkyCoord(0, 0, unit="deg"), polarisation=(model,))
+    stokes = _source_stokes(
+        np.full(3, 0.1), np.zeros(3), np.zeros(3), 0.0, FREQUENCY
+    ).assign_attrs(source="a")
+    table = measure_angle_offsets([stokes], SkyModel((source,)), [0.0])
+    assert table.empty
+    assert "covers the measured frequencies" in caplog.text

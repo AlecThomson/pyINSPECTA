@@ -27,8 +27,10 @@ from astropy.units import Quantity
 from numpy.typing import NDArray
 
 from sdhdf import calibration
+from sdhdf.attributes import parse_unit
 from sdhdf.averaging import mean_angle
 from sdhdf.calibration import interpolate_to_frequency
+from sdhdf.logger import logger
 
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF
@@ -447,34 +449,141 @@ def fit_rotation_measure(
     }
 
 
+def measure_channel_angle_offsets(
+    stokes: xr.Dataset, source: Source, ionospheric_rotation_measure: float
+) -> xr.Dataset:
+    """Polarisation angle error in each channel, against a source's models.
+
+    The ionospheric rotation is taken off the measured angle, which is then
+    compared with the model that
+    :meth:`~sdhdf.skymodel.Source.choose_polarisation_models` picks for each
+    channel.
+
+    Args:
+        stokes (xr.Dataset): :func:`measure_source_stokes` result.
+        source (Source): The source, with polarisation models.
+        ionospheric_rotation_measure (float): Ionospheric rotation measure
+            (rad/m2) during the scan.
+
+    Returns:
+        xr.Dataset: For each frequency, the ``offset`` (measured - model, deg,
+        in [-90, 90)) and its ``offset_error``, the measured and model
+        ``fraction`` and ``model_fraction``, and ``model``, the index into
+        ``source.polarisation`` (-1 where no model covers the channel).
+    """
+    data = stokes["stokes"]
+    frequency = data["frequency"].to_numpy() * parse_unit(
+        data["frequency"].attrs.get("units"), "MHz"
+    )
+    q, u_stokes, total = (data.sel(polarisation=p).to_numpy() for p in "QUI")
+    polarised = np.hypot(q, u_stokes)
+    error = stokes["stokes_error"].sel(polarisation="Q").to_numpy()
+    wavelength_sq = (speed_of_light / frequency).to_value(u.m) ** 2
+    measured = np.degrees(
+        0.5 * np.arctan2(u_stokes, q) - ionospheric_rotation_measure * wavelength_sq
+    )
+    chosen = source.choose_polarisation_models(frequency, stokes.attrs.get("mjd"))
+    model_angle = np.full(frequency.shape, np.nan)
+    model_fraction = np.full(frequency.shape, np.nan)
+    for index in np.unique(chosen[chosen >= 0]):
+        here = chosen == index
+        model = source.polarisation[index]
+        model_angle[here] = model.angle_at(frequency[here]).to_value(u.deg)
+        model_fraction[here] = model.fraction_at(frequency[here])
+    dims = data.sel(polarisation="I").dims
+    return xr.Dataset(
+        {
+            "offset": (dims, (measured - model_angle + 90) % 180 - 90),
+            "offset_error": (dims, np.degrees(0.5 * error / polarised)),
+            "fraction": (dims, polarised / total),
+            "model_fraction": (dims, model_fraction),
+            "model": (dims, chosen),
+        },
+        coords={"frequency": data["frequency"]},
+    )
+
+
+def summarise_angle_offsets(
+    channels: xr.Dataset, clip: float = 5.0
+) -> dict[str, float]:
+    """Weighted mean of channel angle offsets, and their slope in wavelength squared.
+
+    Channels more than ``clip`` times the median absolute deviation from the
+    median offset (e.g. RFI) are left out. A slope means the measured and
+    model rotation measures differ, from the ionosphere or the model.
+
+    Args:
+        channels (xr.Dataset): Channels of :func:`measure_channel_angle_offsets`.
+        clip (float, optional): Outlier threshold. Defaults to 5.
+
+    Returns:
+        dict: ``offset`` and ``offset_error`` (deg, the error scaled up by the
+        scatter), ``residual_rotation_measure`` (rad/m2), the median
+        ``fraction`` and ``model_fraction``, the ``minimum_frequency`` and
+        ``maximum_frequency`` used and their number, ``channels``.
+    """
+    offset = channels["offset"].to_numpy()
+    error = channels["offset_error"].to_numpy()
+    good = np.isfinite(offset) & np.isfinite(error) & (error > 0)
+    # Centre on the circular mean so that clipping and fitting do not straddle the wrap
+    centre = np.degrees(0.5 * np.angle(np.mean(np.exp(2j * np.radians(offset[good])))))
+    offset = (offset - centre + 90) % 180 - 90 + centre
+    deviation = np.abs(offset - np.median(offset[good]))
+    good &= deviation <= clip * np.median(deviation[good])
+    weight = 1 / error[good] ** 2
+    mean = float(np.sum(weight * offset[good]) / np.sum(weight))
+    n = int(good.sum())
+    scatter = np.sum(weight * (offset[good] - mean) ** 2) / max(n - 1, 1)
+    frequency = channels["frequency"].to_numpy()[good]
+    residual_rm = np.nan
+    if n > 2:
+        wavelength_sq = (
+            speed_of_light
+            / (frequency * parse_unit(channels["frequency"].attrs.get("units"), "MHz"))
+        ).to_value(u.m) ** 2
+        slope = np.polyfit(wavelength_sq, offset[good], 1, w=np.sqrt(weight))[0]
+        residual_rm = float(np.radians(slope))
+    return {
+        "offset": (mean + 90) % 180 - 90,
+        "offset_error": float(np.sqrt(max(scatter, 1.0) / np.sum(weight))),
+        "residual_rotation_measure": residual_rm,
+        "fraction": float(np.median(channels["fraction"].to_numpy()[good])),
+        "model_fraction": float(np.median(channels["model_fraction"].to_numpy()[good])),
+        "minimum_frequency": float(frequency.min()),
+        "maximum_frequency": float(frequency.max()),
+        "channels": n,
+    }
+
+
 def measure_angle_offsets(
     measurements: Sequence[xr.Dataset],
     sky: SkyModel,
     ionospheric_rotation_measures: Sequence[float] | None = None,
+    clip: float = 5.0,
     **iono_kwargs: Any,
 ) -> pd.DataFrame:
     """Measure the polarisation angle error with sources of known polarisation.
 
-    Each source's rotation measure and angle are fitted (:func:`fit_rotation_measure`)
-    and compared with its sky model at the model's reference frequency, after
-    taking off the ionospheric rotation. Pass the median ``offset`` to
+    Each source is compared with its models channel by channel
+    (:func:`measure_channel_angle_offsets`) after taking off the ionospheric
+    rotation, and the channels of each model are averaged
+    (:func:`summarise_angle_offsets`). Pass the median ``offset`` to
     :meth:`sdhdf.sdhdf.SDHDF.to_stokes` as ``angle_offset``, or store it in
     the solutions with :func:`add_polarisation_calibration`.
 
     Args:
         measurements (Sequence): :func:`measure_source_stokes` results.
-        sky (SkyModel): Sky model with a
-            :class:`~sdhdf.skymodel.PolarisationModel` for each source.
+        sky (SkyModel): Sky model with polarisation models for each source.
         ionospheric_rotation_measures (Sequence[float], optional): Ionospheric
             rotation measure (rad/m2) for each measurement. Defaults to
             computing them with :func:`compute_ionospheric_rotation_measure`.
+        clip (float, optional): See :func:`summarise_angle_offsets`.
         **iono_kwargs: Passed to spinifex, e.g. ``output_directory``.
 
     Returns:
-        pd.DataFrame: One row per measurement, with the measured and model
-        ``fraction``, ``angle`` (deg) and ``rotation_measure`` (rad/m2), the
-        measured errors, the ``ionospheric_rotation_measure`` and the angle
-        ``offset`` (measured - model, deg).
+        pd.DataFrame: One row per measurement and model used, with the
+        source, the model's ``reference`` and ``model_rotation_measure``, the ``ionospheric_rotation_measure`` and
+        the columns of :func:`summarise_angle_offsets`.
     """
     if ionospheric_rotation_measures is None:
         ionospheric_rotation_measures = [
@@ -483,33 +592,33 @@ def measure_angle_offsets(
     rows = []
     for stokes, rm_ion in zip(measurements, ionospheric_rotation_measures, strict=True):
         source = sky.source(stokes.attrs["source"])
-        model = source.polarisation
-        if model is None:
+        if not source.polarisation:
             msg = f"No polarisation model for {source.name}"
             raise ValueError(msg)
-        fit = fit_rotation_measure(stokes, model.reference_frequency)
-        reference_sq = (speed_of_light / model.reference_frequency).to_value(u.m) ** 2
-        intrinsic = fit["angle"] - np.degrees(rm_ion * reference_sq)
-        offset = (intrinsic - model.angle.to_value(u.deg) + 90) % 180 - 90
-        rows.append(
-            {
-                "source": source.name,
-                "mjd": stokes.attrs["mjd"],
-                "parallactic_angle": stokes.attrs["parallactic_angle"],
-                "fraction": fit["fraction"],
-                "model_fraction": model.fraction,
-                "angle": intrinsic,
-                "angle_error": fit["angle_error"],
-                "model_angle": model.angle.to_value(u.deg),
-                "rotation_measure": fit["rotation_measure"] - rm_ion,
-                "rotation_measure_error": fit["rotation_measure_error"],
-                "ionospheric_rotation_measure": rm_ion,
-                "model_rotation_measure": None
-                if model.rotation_measure is None
-                else model.rotation_measure.to_value(u.rad / u.m**2),
-                "offset": offset,
-            }
-        )
+        channels = measure_channel_angle_offsets(stokes, source, rm_ion)
+        used = np.unique(channels["model"].to_numpy())
+        if not (used >= 0).any():
+            logger.warning(
+                f"No polarisation model of {source.name} covers the measured frequencies"
+            )
+        for index in used[used >= 0]:
+            model = source.polarisation[index]
+            rm = getattr(model, "rotation_measure", None)
+            rows.append(
+                {
+                    "source": source.name,
+                    "reference": model.reference,
+                    "mjd": stokes.attrs["mjd"],
+                    "parallactic_angle": stokes.attrs["parallactic_angle"],
+                    **summarise_angle_offsets(
+                        channels.where(channels["model"] == index, drop=True), clip
+                    ),
+                    "ionospheric_rotation_measure": rm_ion,
+                    "model_rotation_measure": None
+                    if rm is None
+                    else rm.to_value(u.rad / u.m**2),
+                }
+            )
     return pd.DataFrame(rows)
 
 

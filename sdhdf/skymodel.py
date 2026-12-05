@@ -1,13 +1,13 @@
 """Calibrator sky models: flux density and polarisation of calibrator sources.
 
 A sky model is a TOML file (see ``sdhdf/data/calibrators.toml`` for the
-format). Catalogue fetchers return the same objects, so a fetched model can be
-saved and reused offline.
+format). The built-in models are made by ``scripts/build_calibrators.py`` from
+the published tables. :func:`fetch_atca_source` returns the same objects, so a
+fetched model can be saved and reused offline.
 """
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
 import sys
@@ -15,7 +15,6 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from importlib import resources
-from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +24,7 @@ import pandas as pd
 from astropy.constants import c as speed_of_light  # ty: ignore[missing-module-member]
 from astropy.coordinates import SkyCoord
 from astropy.units import Quantity
+from numpy.typing import NDArray
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -64,9 +64,25 @@ class FluxModel:
         return u.Quantity(np.polynomial.polynomial.polyval(x, self.coefficients), u.Jy)
 
 
+def _wavelength_sq(frequency: Quantity) -> NDArray[np.float64]:
+    return np.asarray((speed_of_light / frequency).to_value(u.m) ** 2, dtype=float)
+
+
+def _within(
+    frequency: Quantity, frequency_range: tuple[Quantity, Quantity] | None
+) -> NDArray[np.bool_]:
+    if frequency_range is None:
+        return np.ones(np.shape(frequency), dtype=bool)
+    low, high = frequency_range
+    return np.asarray((frequency >= low) & (frequency <= high), dtype=bool)
+
+
 @dataclass(frozen=True)
 class PolarisationModel:
-    """Linear polarisation of a source.
+    """Linear polarisation of a source: a power law in wavelength with Faraday rotation.
+
+    The fraction is ``fraction * (lambda / lambda_ref) ** fraction_index`` and
+    the angle ``angle + rotation_measure * (lambda**2 - lambda_ref**2)``.
 
     Attributes:
         reference_frequency (Quantity): Frequency at which ``fraction`` and
@@ -75,6 +91,10 @@ class PolarisationModel:
         angle (Quantity): Polarisation angle, east of north.
         rotation_measure (Quantity | None): Rotation measure, if known.
         reference (str): Where the model comes from.
+        fraction_index (float): Power-law index of the fraction in wavelength.
+        frequency_range (tuple[Quantity, Quantity] | None): Frequencies the
+            model was measured over, or None for no limit.
+        mjd (float | None): Epoch of the model.
     """
 
     reference_frequency: Quantity
@@ -82,6 +102,16 @@ class PolarisationModel:
     angle: Quantity
     rotation_measure: Quantity | None = None
     reference: str = ""
+    fraction_index: float = 0.0
+    frequency_range: tuple[Quantity, Quantity] | None = None
+    mjd: float | None = None
+
+    def fraction_at(self, frequency: Quantity) -> NDArray[np.float64]:
+        """Linearly polarised fraction at ``frequency``."""
+        ratio = (self.reference_frequency / frequency).to_value(
+            u.dimensionless_unscaled
+        )
+        return np.asarray(self.fraction * ratio**self.fraction_index, dtype=float)
 
     def angle_at(self, frequency: Quantity) -> Quantity:
         """Polarisation angle at ``frequency``, using the rotation measure."""
@@ -93,6 +123,125 @@ class PolarisationModel:
         ) ** 2
         rotation = (self.rotation_measure * delta_wavelength_sq).to(u.rad)
         return (self.angle + rotation).to(u.deg)
+
+    def covers(self, frequency: Quantity) -> NDArray[np.bool_]:
+        """Whether each frequency is within ``frequency_range``."""
+        return _within(frequency, self.frequency_range)
+
+    @classmethod
+    def from_dict(cls, entry: dict[str, Any]) -> PolarisationModel:
+        """Read one ``[[source.polarisation]]`` entry of a sky model file."""
+        rm = entry.get("rotation_measure")
+        frequency_range = entry.get("frequency_range")
+        return cls(
+            reference_frequency=u.Quantity(entry["reference_frequency"]),
+            fraction=entry["fraction"],
+            angle=u.Quantity(entry["angle"]),
+            rotation_measure=None if rm is None else u.Quantity(rm),
+            reference=entry.get("reference", ""),
+            fraction_index=entry.get("fraction_index", 0.0),
+            frequency_range=None
+            if frequency_range is None
+            else (u.Quantity(frequency_range[0]), u.Quantity(frequency_range[1])),
+            mjd=entry.get("mjd"),
+        )
+
+    def to_toml(self) -> str:
+        """This model as a ``[[source.polarisation]]`` entry of a sky model file."""
+        lines = [
+            "[[source.polarisation]]",
+            f'reference_frequency = "{self.reference_frequency}"',
+            f"fraction = {self.fraction}",
+            f'angle = "{self.angle}"',
+        ]
+        if self.rotation_measure is not None:
+            lines.append(f'rotation_measure = "{self.rotation_measure}"')
+        if self.fraction_index:
+            lines.append(f"fraction_index = {self.fraction_index}")
+        if self.frequency_range is not None:
+            low, high = self.frequency_range
+            lines.append(f'frequency_range = ["{low}", "{high}"]')
+        if self.mjd is not None:
+            lines.append(f"mjd = {self.mjd}")
+        lines.append(f"reference = {json.dumps(self.reference)}")
+        return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True, eq=False)
+class TabulatedPolarisation:
+    """Linear polarisation of a source tabulated against frequency.
+
+    Fraction and angle are interpolated linearly in wavelength squared, and
+    are NaN outside the tabulated frequencies.
+
+    Attributes:
+        frequency (Quantity): Tabulated frequencies.
+        fraction (tuple[float, ...]): Linearly polarised fraction at each.
+        angle (Quantity): Polarisation angle at each, east of north.
+        mjd (float | None): Epoch of the table.
+        reference (str): Where the table comes from.
+    """
+
+    frequency: Quantity
+    fraction: tuple[float, ...]
+    angle: Quantity
+    mjd: float | None = None
+    reference: str = ""
+
+    @property
+    def frequency_range(self) -> tuple[Quantity, Quantity]:
+        """Lowest and highest tabulated frequency."""
+        return self.frequency.min(), self.frequency.max()
+
+    def _interpolate(
+        self, frequency: Quantity, values: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        order = np.argsort(_wavelength_sq(self.frequency))
+        result = np.interp(
+            _wavelength_sq(frequency),
+            _wavelength_sq(self.frequency)[order],
+            values[order],
+        )
+        return np.asarray(np.where(self.covers(frequency), result, np.nan))
+
+    def fraction_at(self, frequency: Quantity) -> NDArray[np.float64]:
+        """Linearly polarised fraction at ``frequency``."""
+        return self._interpolate(frequency, np.asarray(self.fraction, dtype=float))
+
+    def angle_at(self, frequency: Quantity) -> Quantity:
+        """Polarisation angle at ``frequency``."""
+        order = np.argsort(self.frequency)
+        unwrapped = np.empty(len(order))
+        unwrapped[order] = np.unwrap(self.angle.to_value(u.deg)[order], period=180)
+        return u.Quantity(self._interpolate(frequency, unwrapped), u.deg)
+
+    def covers(self, frequency: Quantity) -> NDArray[np.bool_]:
+        """Whether each frequency is within the table."""
+        return _within(frequency, self.frequency_range)
+
+    @classmethod
+    def from_dict(cls, entry: dict[str, Any]) -> TabulatedPolarisation:
+        """Read one tabulated ``[[source.polarisation]]`` entry of a sky model file."""
+        return cls(
+            frequency=u.Quantity([u.Quantity(f) for f in entry["frequency"]]),
+            fraction=tuple(entry["fraction"]),
+            angle=u.Quantity([u.Quantity(a) for a in entry["angle"]]),
+            mjd=entry.get("mjd"),
+            reference=entry.get("reference", ""),
+        )
+
+    def to_toml(self) -> str:
+        """This table as a ``[[source.polarisation]]`` entry of a sky model file."""
+        lines = [
+            "[[source.polarisation]]",
+            f"frequency = {json.dumps([str(f) for f in self.frequency])}",
+            f"fraction = {json.dumps(list(self.fraction))}",
+            f"angle = {json.dumps([str(a) for a in self.angle])}",
+        ]
+        if self.mjd is not None:
+            lines.append(f"mjd = {self.mjd}")
+        lines.append(f"reference = {json.dumps(self.reference)}")
+        return "\n".join(lines) + "\n"
 
 
 @functools.cache
@@ -113,14 +262,15 @@ class Source:
         name (str): Source name.
         position (SkyCoord): Position.
         flux (tuple[FluxModel, ...]): Flux models, one per epoch.
-        polarisation (PolarisationModel | None): Polarisation, if known.
+        polarisation (tuple): Polarisation models
+            (:class:`PolarisationModel` or :class:`TabulatedPolarisation`).
         aliases (tuple[str, ...]): Other names of the source.
     """
 
     name: str
     position: SkyCoord
     flux: tuple[FluxModel, ...] = ()
-    polarisation: PolarisationModel | None = None
+    polarisation: tuple[PolarisationModel | TabulatedPolarisation, ...] = ()
     aliases: tuple[str, ...] = ()
 
     def matches(self, name: str) -> bool:
@@ -149,11 +299,41 @@ class Source:
         """Stokes I flux density at ``frequency``, from the model nearest ``mjd``."""
         return self.flux_model(mjd).flux_density(frequency)
 
+    def choose_polarisation_models(
+        self, frequency: Quantity, mjd: float | None = None
+    ) -> NDArray[np.int64]:
+        """Index into ``polarisation`` of the model to use at each frequency.
+
+        Of the models covering a frequency, the one nearest in time to
+        ``mjd`` is used (the latest with no ``mjd``). Models without an epoch
+        come last.
+
+        Args:
+            frequency (Quantity): Frequencies.
+            mjd (float, optional): Epoch of the observation.
+
+        Returns:
+            NDArray: Model index for each frequency, -1 where none covers it.
+        """
+
+        def distance(index: int) -> float:
+            epoch = self.polarisation[index].mjd
+            if epoch is None:
+                return np.inf
+            return -epoch if mjd is None else abs(epoch - mjd)
+
+        chosen = np.full(np.shape(frequency), -1, dtype=np.int64)
+        for index in sorted(range(len(self.polarisation)), key=distance):
+            covered = self.polarisation[index].covers(frequency)
+            chosen = np.where((chosen < 0) & covered, index, chosen)
+        return chosen
+
     @classmethod
     def from_dict(cls, entry: dict[str, Any]) -> Source:
         """Read one ``[[source]]`` entry of a sky model file.
 
-        Without ``ra`` and ``dec`` the position is resolved from the name with Sesame.
+        Without ``ra`` and ``dec`` the position is resolved from the name with
+        Sesame. ``polarisation`` may be one table or a list of them.
         """
         flux = []
         for model in entry.get("flux", []):
@@ -169,16 +349,13 @@ class Source:
                     reference=model.get("reference", ""),
                 )
             )
-        polarisation = None
-        if (pol := entry.get("polarisation")) is not None:
-            rm = pol.get("rotation_measure")
-            polarisation = PolarisationModel(
-                reference_frequency=u.Quantity(pol["reference_frequency"]),
-                fraction=pol["fraction"],
-                angle=u.Quantity(pol["angle"]),
-                rotation_measure=None if rm is None else u.Quantity(rm),
-                reference=pol.get("reference", ""),
-            )
+        entries = entry.get("polarisation", [])
+        polarisation = tuple(
+            TabulatedPolarisation.from_dict(pol)
+            if "frequency" in pol
+            else PolarisationModel.from_dict(pol)
+            for pol in ([entries] if isinstance(entries, dict) else entries)
+        )
         if "ra" in entry:
             position = SkyCoord(entry["ra"], entry["dec"], unit=(u.hourangle, u.deg))
         else:
@@ -213,17 +390,8 @@ class Source:
             if model.mjd is not None:
                 lines.append(f"mjd = {model.mjd}")
             lines.append(f"reference = {json.dumps(model.reference)}")
-        if (pol := self.polarisation) is not None:
-            lines += [
-                "",
-                "[source.polarisation]",
-                f'reference_frequency = "{pol.reference_frequency}"',
-                f"fraction = {pol.fraction}",
-                f'angle = "{pol.angle}"',
-            ]
-            if pol.rotation_measure is not None:
-                lines.append(f'rotation_measure = "{pol.rotation_measure}"')
-            lines.append(f"reference = {json.dumps(pol.reference)}")
+        for pol in self.polarisation:
+            lines += ["", pol.to_toml().rstrip("\n")]
         return "\n".join(lines) + "\n"
 
 
@@ -338,51 +506,6 @@ def fetch_atca_source(
     )
 
 
-def query_vizier(
-    table: str,
-    position: SkyCoord,
-    radius: Quantity,
-    columns: list[str],
-    server: str = "vizier.cds.unistra.fr",
-) -> pd.DataFrame:
-    """Cone search of a VizieR table.
-
-    Args:
-        table (str): VizieR table (e.g. ``"J/other/PASA/43.89/srdr2"``).
-        position (SkyCoord): Search centre.
-        radius (Quantity): Search radius.
-        columns (list[str]): Columns to return. ``_r`` (distance from the
-            centre, arcmin) is always added.
-        server (str, optional): VizieR server or mirror.
-
-    Returns:
-        pd.DataFrame: The matching rows.
-    """
-    icrs = position.icrs
-    query = urllib.parse.urlencode(
-        {
-            "-source": table,
-            "-c": f"{icrs.ra.deg} {icrs.dec.deg}",
-            "-c.rm": radius.to_value(u.arcmin),
-            "-out": ",".join([*columns, "_r"]),
-            "-out.max": "unlimited",
-        }
-    )
-    url = f"https://{server}/viz-bin/asu-tsv?{query}"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        text = response.read().decode()
-    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
-    # After the header come a units line and a dashes line
-    body = "\n".join(lines[:1] + lines[3:])
-    rows = pd.read_csv(StringIO(body), sep="\t", dtype=str)
-    rows.columns = rows.columns.str.strip()
-    for column in rows.columns:
-        rows[column] = rows[column].str.strip()
-        with contextlib.suppress(ValueError):
-            rows[column] = pd.to_numeric(rows[column])
-    return rows
-
-
 def integrate_beam_polarisation(
     components: pd.DataFrame,
     beam_fwhm: Quantity,
@@ -394,7 +517,8 @@ def integrate_beam_polarisation(
 
     Components are weighted by a Gaussian beam centred on the search position
     and their Q and U are summed, each rotated to ``reference_frequency`` with
-    its own rotation measure.
+    its own rotation measure. Angles must be east of local north: SPICE-RACS
+    DR2 angles need the correction of POSSUM-Collaboration/spice-racs-fix.
 
     Args:
         components (pd.DataFrame): SPICE-RACS rows with ``Name``, ``FTotI``
@@ -438,40 +562,4 @@ def integrate_beam_polarisation(
         angle=(0.5 * np.arctan2(u_stokes, q)).to(u.deg) % (180 * u.deg),
         rotation_measure=np.average(rm, weights=polarised_intensity),
         reference=reference,
-    )
-
-
-def fetch_spice_racs_polarisation(
-    position: SkyCoord,
-    beam_fwhm: Quantity,
-    reference_frequency: Quantity = 943.5 * u.MHz,
-    server: str = "vizier.cds.unistra.fr",
-    table: str = "J/other/PASA/43.89/srdr2",
-    min_snr: float = 8,
-) -> PolarisationModel:
-    """Polarisation of a calibrator, summed over a beam from SPICE-RACS.
-
-    Args:
-        position (SkyCoord): Pointing centre.
-        beam_fwhm (Quantity): Beam FWHM at ``reference_frequency``.
-        reference_frequency (Quantity, optional): Frequency of the result.
-            Defaults to 943.5 MHz, the SPICE-RACS DR2 centre frequency.
-        server (str, optional): VizieR server or mirror.
-        table (str, optional): VizieR table. Defaults to SPICE-RACS DR2.
-        min_snr (float, optional): See :func:`integrate_beam_polarisation`.
-
-    Returns:
-        PolarisationModel: The summed polarisation.
-    """
-    columns = ["Name", "FTotI", "FracPol", "PolPA", "RM", "refFreqPol", "SNRpolint"]
-    components = query_vizier(table, position, 2 * beam_fwhm, columns, server=server)
-    if components.empty:
-        msg = f"No {table} components within {2 * beam_fwhm} of {position}"
-        raise ValueError(msg)
-    return integrate_beam_polarisation(
-        components,
-        beam_fwhm,
-        reference_frequency,
-        min_snr=min_snr,
-        reference=f"{table} via {server}",
     )

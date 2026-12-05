@@ -15,6 +15,7 @@ from sdhdf.skymodel import (
     PolarisationModel,
     SkyModel,
     Source,
+    TabulatedPolarisation,
     integrate_beam_polarisation,
 )
 
@@ -76,24 +77,132 @@ def test_angle_at():
     assert pol.angle_at(1 * u.GHz).to_value(u.deg) == pytest.approx(10)
 
 
+def test_fraction_power_law():
+    # TL24 define p as proportional to lambda ** beta
+    pol = PolarisationModel(1400 * u.MHz, 0.077, 0 * u.deg, fraction_index=-0.83)
+    assert pol.fraction_at(1400 * u.MHz) == pytest.approx(0.077)
+    assert pol.fraction_at(2800 * u.MHz) == pytest.approx(0.077 * 0.5**-0.83)
+    assert pol.covers([100, 1e6] * u.MHz).all()
+
+
+def test_tabulated_interpolates_in_wavelength_squared():
+    table = TabulatedPolarisation(
+        [2.0, 1.0] * u.GHz, (0.2, 0.1), [-170.0, 170.0] * u.deg
+    )
+    # Halfway in wavelength squared between 1 and 2 GHz
+    middle = 1 / np.sqrt((1 / 1.0**2 + 1 / 2.0**2) / 2) * u.GHz
+    assert table.fraction_at(middle) == pytest.approx(0.15)
+    # 170 and -170 deg are 20 deg apart across the wrap
+    angle = table.angle_at(middle).to_value(u.deg)
+    assert (angle + 90) % 180 - 90 == pytest.approx(0, abs=1e-9)
+    outside = table.fraction_at([0.5, 1.0, 3.0] * u.GHz)
+    assert np.isnan(outside[[0, 2]]).all()
+    assert outside[1] == pytest.approx(0.1)
+
+
+def test_choose_polarisation_models():
+    def model(mjd, low=1.0, high=2.0):
+        return PolarisationModel(
+            1 * u.GHz,
+            0.1,
+            0 * u.deg,
+            frequency_range=(low * u.GHz, high * u.GHz),
+            mjd=mjd,
+        )
+
+    source = Source(
+        "a",
+        SkyCoord(0, 0, unit="deg"),
+        polarisation=(
+            model(100),
+            model(200, low=1.5, high=3.0),
+            model(300, low=0.5),
+        ),
+    )
+    frequency = [0.7, 1.2, 1.7, 2.5, 4.0] * u.GHz
+    np.testing.assert_array_equal(
+        source.choose_polarisation_models(frequency, mjd=120), [2, 0, 0, 1, -1]
+    )
+    np.testing.assert_array_equal(
+        source.choose_polarisation_models(frequency, mjd=190), [2, 0, 1, 1, -1]
+    )
+    # The latest without an mjd
+    np.testing.assert_array_equal(
+        source.choose_polarisation_models(frequency), [2, 2, 2, 1, -1]
+    )
+
+
+def test_one_polarisation_table_reads():
+    sky = SkyModel.from_toml(
+        '[[source]]\nname = "a"\nra = "0:0:0"\ndec = "0:0:0"\n'
+        "[source.polarisation]\n"
+        'reference_frequency = "1 GHz"\nfraction = 0.1\nangle = "10 deg"\n'
+    )
+    (model,) = sky.source("a").polarisation
+    assert isinstance(model, PolarisationModel)
+    assert model.frequency_range is None
+
+
+def test_builtin_polarisation_calibrators():
+    sky = SkyModel.builtin()
+    # TL24 (J/AJ/167/273) at 1.4 GHz
+    (tl24,) = sky.source("J0108+0134").polarisation
+    assert isinstance(tl24, PolarisationModel)
+    assert tl24.fraction_at(1400 * u.MHz) == pytest.approx(0.0388)
+    assert tl24.angle_at(1400 * u.MHz).to_value(u.deg) == pytest.approx(-86.5)
+    assert tl24.rotation_measure is not None
+    assert tl24.rotation_measure.to_value(u.rad / u.m**2) == pytest.approx(-8.1)
+    # 3C138 from TL24 at L band and PB13 above it
+    source = sky.source("3C 138")
+    frequency = [1000, 2000, 5000] * u.MHz
+    chosen = source.choose_polarisation_models(frequency, mjd=60000)
+    names = [source.polarisation[i].reference.split(",")[0] for i in chosen]
+    assert names == [
+        "Taylor & Legodi 2024",
+        "Perley & Butler 2013",
+        "Perley & Butler 2013",
+    ]
+    assert source.polarisation[chosen[2]].angle_at(5000 * u.MHz).to_value(
+        u.deg
+    ) == pytest.approx(-11)
+
+
 def test_toml_roundtrip(tmp_path):
     source = Source(
         "PKS 0043-424",
         SkyCoord("00:46:17.75", "-42:07:51.5", unit=(u.hourangle, u.deg)),
         flux=(FluxModel(1 * u.GHz, (1.0, -0.5), mjd=61000.5, reference="test"),),
-        polarisation=PolarisationModel(
-            943.5 * u.MHz, 0.15, 151.4 * u.deg, 3.3 * u.rad / u.m**2, "test"
+        polarisation=(
+            PolarisationModel(
+                943.5 * u.MHz,
+                0.15,
+                151.4 * u.deg,
+                3.3 * u.rad / u.m**2,
+                "test",
+                fraction_index=-0.5,
+                frequency_range=(744 * u.MHz, 1032 * u.MHz),
+                mjd=60000.0,
+            ),
+            TabulatedPolarisation(
+                [1.05, 1.45] * u.GHz, (0.056, 0.075), [-14.0, -11.0] * u.deg, mjd=1.0
+            ),
         ),
         aliases=("0043-424",),
     )
     path = tmp_path / "sky.toml"
     SkyModel.builtin().with_sources(source).to_file(path)
     read = SkyModel.from_file(path)
-    assert len(read.sources) == 2
+    assert len(read.sources) == len(SkyModel.builtin().sources) + 1
     back = read.source("0043-424")
     assert back.position.separation(source.position).to_value(u.arcsec) < 0.1
     assert back.flux == source.flux
-    assert back.polarisation == source.polarisation
+    assert back.polarisation[0] == source.polarisation[0]
+    table = back.polarisation[1]
+    assert isinstance(table, TabulatedPolarisation)
+    np.testing.assert_allclose(table.frequency.to_value(u.GHz), [1.05, 1.45])
+    np.testing.assert_allclose(table.angle.to_value(u.deg), [-14.0, -11.0])
+    assert table.fraction == (0.056, 0.075)
+    assert table.mjd == 1.0
     assert read.source("1934-638").flux_density(
         1.4 * u.GHz
     ) == SkyModel.builtin().source("1934-638").flux_density(1.4 * u.GHz)
@@ -199,24 +308,6 @@ def test_fetch_atca_unknown(monkeypatch):
     )
     with pytest.raises(KeyError):
         skymodel.fetch_atca_source("nothing")
-
-
-def test_query_vizier_parses_tsv(monkeypatch):
-    tsv = (
-        "#RESOURCE=x\n#Column\tName\n\n"
-        "Name\tFTotI\t_r\n \tJy\tarcmin\n----\t----\t----\n"
-        "RACS_1 \t 1.5\t 0.2\nRACS_2 \t 2.5\t 0.4\n"
-    )
-    monkeypatch.setattr(
-        skymodel.urllib.request,
-        "urlopen",
-        lambda *_args, **_kwargs: _Response(tsv.encode()),
-    )
-    rows = skymodel.query_vizier(
-        "t", SkyCoord(0, 0, unit="deg"), 1 * u.arcmin, ["Name", "FTotI"]
-    )
-    assert rows["Name"].tolist() == ["RACS_1", "RACS_2"]
-    assert rows["FTotI"].tolist() == [1.5, 2.5]
 
 
 def test_position_resolved_with_sesame(monkeypatch: pytest.MonkeyPatch) -> None:
