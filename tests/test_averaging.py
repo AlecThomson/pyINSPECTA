@@ -113,6 +113,7 @@ def test_time_average_keeps_fractional_mjd_unit(band):
         ("AZIMUTH_ANGLE", [359.0, 1.0], 0.0),
         ("AZIMUTH_ANGLE", [350.0, 352.0], 351.0),
         ("HOUR_ANGLE", [23.0, 1.0], 0.0),
+        ("HOUR_ANGLE", [23.9, 0.1], 0.0),
         ("HOUR_ANGLE", [-1.0, 3.0], 1.0),
     ],
 )
@@ -155,6 +156,8 @@ def test_mean_angle_axis_and_units():
         averaging.mean_angle(angles.to(u.rad), axis=1).to_value(u.deg),
         mean.to_value(u.deg),
     )
+    hours = averaging.mean_angle([23.9, 0.1] * u.hourangle).to_value(u.hourangle)
+    assert 0 <= hours < 24
 
 
 def test_median(band):

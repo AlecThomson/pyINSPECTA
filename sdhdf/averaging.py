@@ -70,8 +70,9 @@ def samples_per_width(ds: xr.Dataset, dim: str, width: int | Quantity) -> int:
 def mean_angle(angles: Quantity, axis: int | None = None) -> Quantity:
     """Circular mean of angles.
 
-    The result keeps the convention of the input: in [0, 360) degrees when
-    every angle is non-negative, otherwise in (-180, 180].
+    The result keeps the convention of the input: in [0, 360) degrees (or a
+    full turn in other units) when every angle is non-negative, otherwise in
+    (-180, 180].
 
     Args:
         angles (Quantity): Angles.
@@ -81,12 +82,17 @@ def mean_angle(angles: Quantity, axis: int | None = None) -> Quantity:
         Quantity: The mean angle, in the unit of ``angles``.
     """
     radians = np.asarray(angles.to_value(u.rad), dtype=float)
-    mean = np.angle(np.mean(np.exp(1j * radians), axis=axis))
+    mean = (np.angle(np.mean(np.exp(1j * radians), axis=axis)) * u.rad).to_value(
+        angles.unit
+    )
     if np.all(radians[np.isfinite(radians)] >= 0):
-        mean = np.mod(mean, 2 * np.pi)
+        # Wrapped in the input unit, as converting after can round up to a full
+        # turn. A cycle converts to exactly 24 h; 2 pi rad gives 24.000000000000004.
+        full_turn = u.cycle.to(angles.unit)
+        mean = np.mod(mean, full_turn)
         # mod of a tiny negative number rounds to exactly a full turn
-        mean = np.where(mean >= 2 * np.pi, 0.0, mean)
-    return (mean * u.rad).to(angles.unit)
+        mean = np.where(mean >= full_turn, 0.0, mean)
+    return mean * angles.unit
 
 
 def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
