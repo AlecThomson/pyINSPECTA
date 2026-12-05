@@ -42,6 +42,11 @@ def measure_xy_phase(
 ) -> xr.DataArray:
     """Phase between the receptors from the noise diode's cross product.
 
+    This assumes the diode is linearly polarised. Hobbs et al. (2020) found
+    the UWL diode up to about 30% circularly polarised near 4 GHz, which
+    adds its own phase and mixes U and V, so a warning is logged for
+    channels above 3 GHz.
+
     Args:
         diode_counts (xr.DataArray): Diode on - off signal with ``CR`` and
             ``CI`` (polarisation, frequency).
@@ -50,6 +55,15 @@ def measure_xy_phase(
     Returns:
         xr.DataArray: Phase in radians (frequency).
     """
+    frequency_mhz = (
+        frequency.to_numpy() * parse_unit(frequency.attrs.get("units"), "MHz")
+    ).to_value(u.MHz)
+    if frequency_mhz.size and frequency_mhz.max() > 3000:
+        logger.warning(
+            "The noise diode is partly circularly polarised above about 3 GHz "
+            f"({frequency_mhz.min():.0f}-{frequency_mhz.max():.0f} MHz here), "
+            "which the XY phase does not correct: U and V mix there."
+        )
     cross = interpolate_to_frequency(
         diode_counts.sel(polarisation=["CR", "CI"]), frequency
     ).transpose("polarisation", "frequency")

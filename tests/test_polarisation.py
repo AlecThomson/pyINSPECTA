@@ -70,6 +70,18 @@ def _diode(phase):
     )
 
 
+def test_xy_phase_warns_above_3_ghz(caplog):
+    frequency = xr.DataArray([2900.0, 3100.0], dims="frequency", attrs={"units": "MHz"})
+    measure_xy_phase(_diode(0.0), frequency.isel(frequency=[0]))
+    assert "circularly polarised" not in caplog.text
+    measure_xy_phase(_diode(0.0), frequency)
+    assert "circularly polarised above about 3 GHz (2900-3100 MHz here)" in caplog.text
+    caplog.clear()
+    # The unit comes from the coordinate
+    measure_xy_phase(_diode(0.0), (frequency / 1000).assign_attrs(units="GHz"))
+    assert "(2900-3100 MHz here)" in caplog.text
+
+
 def _stokes(ds, phase=0.0, feed_angle=45 * u.deg):
     result = convert_to_stokes(
         ds, measure_xy_phase(_diode(phase), ds["frequency"]), feed_angle
