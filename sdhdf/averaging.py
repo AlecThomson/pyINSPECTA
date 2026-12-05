@@ -105,14 +105,19 @@ def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
         "WIND_DIRECTION",
     )
     if coord.name in wrapping_angles:
-        blocks = coord.coarsen({dim: n}, boundary="trim").construct(
-            {dim: (dim, "sample")}
-        )
         unit = parse_unit(coord.attrs.get("units"), "deg")
-        mean = mean_angle(
-            blocks.to_numpy() * unit, axis=blocks.get_axis_num("sample")
-        ).to_value(unit)
-        return xr.DataArray(mean.astype(coord.dtype), dims=coord.dims, name=coord.name)
+        if unit == u.h:  # an hour angle in hours
+            unit = u.hourangle
+        if unit.physical_type == "angle":
+            blocks = coord.coarsen({dim: n}, boundary="trim").construct(
+                {dim: (dim, "sample")}
+            )
+            mean = mean_angle(
+                blocks.to_numpy() * unit, axis=blocks.get_axis_num("sample")
+            ).to_value(unit)
+            return xr.DataArray(
+                mean.astype(coord.dtype), dims=coord.dims, name=coord.name
+            )
     if np.issubdtype(coord.dtype, np.number) and not np.issubdtype(
         coord.dtype, np.integer
     ):

@@ -112,18 +112,23 @@ def test_time_average_keeps_fractional_mjd_unit(band):
         ("PARALLACTIC_ANGLE", [10.0, 20.0], 15.0),
         ("AZIMUTH_ANGLE", [359.0, 1.0], 0.0),
         ("AZIMUTH_ANGLE", [350.0, 352.0], 351.0),
+        ("HOUR_ANGLE", [23.0, 1.0], 0.0),
+        ("HOUR_ANGLE", [-1.0, 3.0], 1.0),
     ],
 )
 def test_time_average_wrapping_angles(band, name, values, expected):
-    band = band.assign_coords({name: ("time", values)})
+    # Hour angles are given in hours, the rest in degrees
+    units = "hours" if name == "HOUR_ANGLE" else "degrees"
+    turn = 24 if name == "HOUR_ANGLE" else 360
+    band = band.assign_coords({name: ("time", values, {"units": units})})
     out = averaging.average(band, time=2)
     mean = float(out[name][0])
-    assert abs((mean - expected + 180) % 360 - 180) < 1e-9
+    assert abs((mean - expected + turn / 2) % turn - turn / 2) < 1e-9
     # The input convention is kept
     if min(values) >= 0:
-        assert 0 <= mean < 360
+        assert 0 <= mean < turn
     else:
-        assert -180 <= mean <= 180
+        assert -turn / 2 <= mean <= turn / 2
 
 
 def test_warns_on_rotation_within_block(band, caplog):
