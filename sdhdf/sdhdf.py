@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -423,6 +423,17 @@ class SubBand:
         )
 
 
+def _normalisation_factors(beams: list[Beam]) -> set[float]:
+    """Numeric NORMALISATION_FACTOR values of all data arrays (0.0 means unset)."""
+    factors = set()
+    for sb in (sb for beam in beams for sb in beam.subbands):
+        for ds in (sb.astronomy_dataset, sb.calibrator_dataset):
+            for arr in ds.data_vars.values() if ds is not None else ():
+                with suppress(KeyError, TypeError, ValueError):
+                    factors.add(float(arr.attrs["NORMALISATION_FACTOR"]))
+    return factors
+
+
 def _select_polarisation(ds: xr.Dataset, polarisation: int | str) -> xr.Dataset:
     if isinstance(polarisation, str):
         return ds.sel(polarisation=polarisation)
@@ -585,6 +596,13 @@ class SDHDF:
             metadata = MetaData.from_file(h5)
             beams = [Beam.from_file(h5, label) for label in beam_labels(h5)]
         logger.info(f"Read '{filename.name}' (SDHDF {metadata.version})")
+        factors = _normalisation_factors(beams) - {0.0, 1.0}
+        if factors:
+            logger.warning(
+                f"'{filename.name}' has NORMALISATION_FACTOR {sorted(factors)}. The "
+                "SDHDF definition describes a normalisation already applied, so the "
+                "data are left as they are."
+            )
         sdhdf = cls(metadata=metadata, beams=beams, filename=filename)
         return sdhdf.load(progress=progress) if in_memory else sdhdf
 

@@ -127,3 +127,14 @@ def test_written_mjd_has_units(tmp_path):
         units = column_units(h5["beam_0/band_SB0/metadata/observation_parameters"], {})
     assert parse_unit(units["MJD"], "") == u.d
     assert parse_unit(units["FRACTIONAL_MJD"], "") == u.d
+
+
+@pytest.mark.parametrize(("factor", "warns"), [(2.0, True), (1.0, False), (0.0, False)])
+def test_normalisation_factor_other_than_one_warns(copy_of, caplog, factor, warns):
+    path = copy_of("sdhdf_v3.0.hdf")
+    with h5py.File(path, "r+") as h5:
+        h5["beam_0/band_SB0/astronomy_data/data"].attrs["NORMALISATION_FACTOR"] = factor
+    sdhdf = SDHDF.from_file(path)
+    assert ("NORMALISATION_FACTOR" in caplog.text) == warns
+    data = sdhdf.subbands[0].astronomy_dataset["data"]
+    assert float(data.attrs["NORMALISATION_FACTOR"]) == factor
