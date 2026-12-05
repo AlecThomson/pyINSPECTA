@@ -1373,7 +1373,8 @@ def measure_system_power(
     pointing. Without any overlap, the start of the observation is compared
     with the end of the previous one, which is only reliable when they are
     close in time, on the sky and in elevation. Steps already counted in
-    between are divided out.
+    between are divided out. The power is divided by the band's bandpass in
+    its first observation, so files with different flags compare fairly.
 
     A step means the gain changed (for example the attenuators were reset).
     Its size is the gain ratio, which :func:`transfer_flux_scale` uses to
@@ -1405,15 +1406,30 @@ def measure_system_power(
         key=lambda pair: float(pair[1].astronomy_dataset["time"].min()),
     )
     history: dict[tuple[str, str], list[_Earlier]] = {}
+    bandpasses: dict[tuple[str, str], xr.DataArray] = {}
     rows = []
     for obs, sb in bands:
         ds = sb.astronomy_dataset
-        data = ds["data"].isel(bin=0).where(~ds["flags"])
+        data = (
+            ds["data"]
+            .isel(bin=0)
+            .sel(polarisation=["AA", "BB"])
+            .where(~ds["flags"])
+            .compute()
+        )
+        # Files flag different channels, so each is divided by one bandpass for
+        # the band before the percentile, which then no longer depends on them.
+        # A low percentile in time keeps RFI and sources out of the bandpass.
+        key = (sb.beam_label, sb.label)
+        if key not in bandpasses:
+            bandpasses[key] = data.quantile(0.25, "time")
+        bandpass = bandpasses[key].interp(frequency=ds["frequency"])
         # RFI only adds power, so a low percentile over channels resists
         # unflagged RFI in many channels
+        power = data.quantile(0.25, "frequency")
+        relative = (data / bandpass).quantile(0.25, "frequency")
         series = {
-            pol: np.nanpercentile(data.sel(polarisation=pol).to_numpy(), 25, axis=1)
-            for pol in ("AA", "BB")
+            pol: relative.sel(polarisation=pol).to_numpy() for pol in ("AA", "BB")
         }
         pointing = _pointing(ds)
         name = obs.filename.name if obs.filename else None
@@ -1433,11 +1449,11 @@ def measure_system_power(
             "beam": sb.beam_label,
             "band": sb.label,
             "frequency": float(ds["frequency"].median()),
-            "AA": float(np.nanmedian(series["AA"])),
-            "BB": float(np.nanmedian(series["BB"])),
+            "AA": float(power.sel(polarisation="AA").median()),
+            "BB": float(power.sel(polarisation="BB").median()),
             "diode": diode_on,
         }
-        earlier = history.setdefault((sb.beam_label, sb.label), [])
+        earlier = history.setdefault(key, [])
         gain = {"AA": 1.0, "BB": 1.0}
         if earlier:
             last = earlier[-1]

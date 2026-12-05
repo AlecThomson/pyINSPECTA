@@ -702,6 +702,28 @@ def test_system_power_from_the_diode():
     assert table["gain_step"].iloc[1]
 
 
+def test_system_power_with_different_flags():
+    # Same gain over a sloped bandpass, with the low channels flagged in b only
+    observations = [
+        _observation("a", 61061.0, 100.0, direction=(1.0, 0.0)),
+        _observation("b", 61061.01, 100.0, direction=(0.0, 1.0)),
+    ]
+    for obs in observations:
+        band = obs.subbands[0]
+        ds = band.astronomy_dataset
+        slope = xr.DataArray(
+            np.linspace(0.5, 1.5, ds.sizes["frequency"]), dims="frequency"
+        )
+        band.astronomy_dataset = ds.assign(data=ds["data"] * slope)
+    ds = observations[1].subbands[0].astronomy_dataset
+    flags = ds["flags"].copy(data=np.zeros(ds["flags"].shape, bool))
+    flags[:, : ds.sizes["frequency"] * 2 // 5] = True
+    observations[1].subbands[0].astronomy_dataset = ds.assign(flags=flags)
+    table = calibration.measure_system_power(observations)
+    assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
+    assert not table["gain_step"].any()
+
+
 def test_diode_left_on_is_reported(caplog):
     on = _observation("science", 61061.0, 100.0, diode=True).subbands[0]
     off = _observation("science", 61061.0, 100.0, diode=False).subbands[0]
