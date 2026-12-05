@@ -15,23 +15,20 @@
 # sys.path.insert(0, os.path.abspath('.'))
 from __future__ import annotations
 
+from pathlib import Path
+
 import nbconvert
 import nbformat
 
-# Read the demo notebook and write it to RST
-demo_notebook = nbformat.read("examples/demo.ipynb", as_version=4)
-rst_exporter = nbconvert.RSTExporter()
-# rst_exporter.template_file = 'rst'
-demo_rst, resources = rst_exporter.from_notebook_node(demo_notebook)
 
-# Write the RST to a file
-with open("examples/demo.rst", "w") as f:
-    f.write(demo_rst)
-
-# Write the resources to a file
-for key, val in resources["outputs"].items():
-    with open(f"examples/{key}", "wb") as f:
-        f.write(val)
+def setup(app):
+    """Write the demo notebook as RST, with its figures, before Sphinx reads it."""
+    examples = Path(app.confdir) / "examples"
+    notebook = nbformat.read(examples / "demo.ipynb", as_version=4)
+    rst, resources = nbconvert.RSTExporter().from_notebook_node(notebook)
+    (examples / "demo.rst").write_text(rst)
+    for name, data in resources["outputs"].items():
+        (examples / name).write_bytes(data)
 
 
 # -- Project information -----------------------------------------------------

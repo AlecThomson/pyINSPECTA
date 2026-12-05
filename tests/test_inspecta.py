@@ -14,20 +14,22 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import TEST_FILES, data_path
+from conftest import bundled_test_files, data_path
 
 from sdhdf import SDHDF, upgrade
 
-BIN = os.environ.get("SDHDF_INSPECTA_BIN", "")
-pytestmark = pytest.mark.skipif(
-    not BIN or not os.environ.get("SDHDF_RUNTIME"),
-    reason="INSPECTA not available (set SDHDF_INSPECTA_BIN and SDHDF_RUNTIME)",
-)
+
+@pytest.fixture
+def inspecta() -> Path:
+    """Directory of the INSPECTA programs."""
+    if not os.environ.get("SDHDF_INSPECTA_BIN") or not os.environ.get("SDHDF_RUNTIME"):
+        pytest.skip("INSPECTA not available (set SDHDF_INSPECTA_BIN and SDHDF_RUNTIME)")
+    return Path(os.environ["SDHDF_INSPECTA_BIN"])
 
 
-def _run(prog: str, *args, cwd: Path) -> subprocess.CompletedProcess:
+def _run(inspecta: Path, prog: str, *args, cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [str(Path(BIN) / prog), *map(str, args)],
+        [str(inspecta / prog), *map(str, args)],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -36,9 +38,9 @@ def _run(prog: str, *args, cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
-def quickdump(path: Path) -> np.ndarray:
+def quickdump(inspecta: Path, path: Path) -> np.ndarray:
     """INSPECTA's view of a file: freq, AA, BB, CR, CI, weight, MJD per row."""
-    result = _run("sdhdf_quickdump", "-mjd", path.name, cwd=path.parent)
+    result = _run(inspecta, "sdhdf_quickdump", "-mjd", path.name, cwd=path.parent)
     rows = [
         line.split()[5:]
         for line in result.stdout.splitlines()
@@ -61,14 +63,15 @@ def our_dump(path: Path) -> np.ndarray:
     return np.array(rows)
 
 
-@pytest.mark.parametrize("name", TEST_FILES)
-def test_inspecta_reads_upgraded_files(name, tmp_path):
+@pytest.mark.parametrize("name", bundled_test_files())
+def test_inspecta_reads_upgraded_files(name, tmp_path, inspecta):
     """INSPECTA reads files upgraded to 4.0 exactly as it reads the originals."""
     src = tmp_path / name
     shutil.copy(data_path(name), src)
     up = tmp_path / f"up_{name}"
     upgrade(src, up)
-    original, upgraded, ours = quickdump(src), quickdump(up), our_dump(src)
+    original, upgraded = quickdump(inspecta, src), quickdump(inspecta, up)
+    ours = our_dump(src)
     # Data, frequencies and times are unchanged. Weights are not compared with
     # the original: without stored weights INSPECTA computes its own default
     # from the band edges, which differs slightly from the channel spacing.
@@ -85,7 +88,7 @@ def test_inspecta_reads_upgraded_files(name, tmp_path):
     np.testing.assert_allclose(upgraded[:, 5], weights, rtol=1e-6)
     np.testing.assert_allclose(original[:, :5], ours[:, :5], rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(original[:, 6], ours[:, 5], rtol=0, atol=2e-6)
-    describe = _run("sdhdf_describe", up.name, cwd=tmp_path)
+    describe = _run(inspecta, "sdhdf_describe", up.name, cwd=tmp_path)
     assert describe.returncode == 0
     assert "4.0" in describe.stdout
 
@@ -93,7 +96,7 @@ def test_inspecta_reads_upgraded_files(name, tmp_path):
 @pytest.mark.parametrize(
     ("args", "kwargs"), [(("-fav", 4), {"frequency": 4}), (("-tav", 2), {"time": 2})]
 )
-def test_weighted_averaging_matches_inspecta(args, kwargs, tmp_path):
+def test_weighted_averaging_matches_inspecta(args, kwargs, tmp_path, inspecta):
     """Averaging with flags and weights agrees with sdhdf_modify, and we read its output."""
     sdhdf = SDHDF.from_file(data_path("sdhdf_v3.0.hdf"), in_memory=True)
     sb = sdhdf.subbands[0]
@@ -107,7 +110,7 @@ def test_weighted_averaging_matches_inspecta(args, kwargs, tmp_path):
     path = tmp_path / "weighted.hdf"
     sdhdf.write(path)
 
-    result = _run("sdhdf_modify", *args, "-e", "mod", path.name, cwd=tmp_path)
+    result = _run(inspecta, "sdhdf_modify", *args, "-e", "mod", path.name, cwd=tmp_path)
     theirs = (
         SDHDF.from_file(tmp_path / "weighted.mod.hdf").subbands[0].astronomy_dataset
     )

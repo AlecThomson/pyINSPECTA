@@ -1,6 +1,8 @@
 [[source]]
 name = "PKS 0407-658"
 aliases = ["0407-658", "0407"]
+ra = "4:08:20.380"
+dec = "-65:45:09.08"
 
 [[source.flux]]
 reference_frequency = "1.0 GHz"
@@ -10,11 +12,15 @@ reference = "ATCA calibrator database (16cm)"
 
 [[source]]
 name = "PKS 0043-424"
-aliases = ["0043-424", "0043"]
+aliases = ["0043-424", "J0046-4207"]
+ra = "0:46:17.742"
+dec = "-42:07:51.43"
 
-[source.polarisation]
+[[source.polarisation]]
 reference_frequency = "943.5 MHz"
-fraction = 0.150
-angle = "151.4 deg"
+fraction = 0.1499
+angle = "150.61 deg"
 rotation_measure = "3.33 rad / m2"
-reference = "SPICE-RACS DR2 (Thomson et al. 2026; VizieR J/other/PASA/43.89/srdr2), summed over a 21 arcmin beam by fetch_spice_racs_polarisation"
+frequency_range = ["803.5 MHz", "1083.5 MHz"]
+mjd = 60317.4
+reference = "SPICE-RACS DR2 (Thomson et al. 2026; VizieR J/other/PASA/43.89/srdr2), rotated to local north and summed over the 21.3 arcmin Parkes beam by spice_racs_model.py; peak-pixel fractions of resolved lobes, so the fraction is an upper bound"

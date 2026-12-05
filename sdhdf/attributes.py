@@ -9,8 +9,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import astropy.units as u
 import h5py
 import numpy as np
+import xarray as xr
 
 from sdhdf.definition import definition
 
@@ -98,6 +100,35 @@ def decode_attr(value: Any) -> Any:
     if isinstance(value, np.void) and value.dtype.names:
         return _decode_compound(np.asarray(value))
     return clean(value)
+
+
+def parse_unit(text: str | None, default: str) -> u.UnitBase:
+    """Astropy unit of a unit string recorded in a file.
+
+    Args:
+        text (str, optional): The recorded unit, e.g. ``"degrees"``.
+        default (str): Unit to use when nothing is recorded.
+
+    Returns:
+        u.UnitBase: The unit.
+    """
+    if text is None or is_placeholder(text):
+        text = default
+    return u.Unit(definition().unit_spellings.get(text.strip(), text.strip()))
+
+
+def angle_in_degrees(values: xr.DataArray) -> xr.DataArray:
+    """Angles read from a file, converted from their recorded unit to degrees.
+
+    Args:
+        values (xr.DataArray): Angles, in degrees unless their ``units``
+            attribute says otherwise.
+
+    Returns:
+        xr.DataArray: The angles in degrees.
+    """
+    factor = float(parse_unit(values.attrs.get("units"), "deg").to(u.deg))
+    return (values.astype(float) * factor).assign_attrs(units="deg")
 
 
 def attr_unit(value: Any) -> str | None:

@@ -1,4 +1,5 @@
-# Built-in calibrator sky model. User sky models use the same format.
+# Built-in calibrator sky model, made by scripts/build_calibrators.py.
+# User sky models use the same format.
 #
 # [[source]]
 # name = "PKS 1934-638"
@@ -13,18 +14,213 @@
 # mjd = 55613.3                      # optional: epoch of the model, the nearest is used
 # reference = "..."
 #
-# [source.polarisation]              # optional
+# [[source.polarisation]]            # optional, any number
 # reference_frequency = "943.5 MHz"  # fraction and angle are given at this frequency
 # fraction = 0.15
-# angle = "151.5 deg"
-# rotation_measure = "3.3 rad / m2"  # optional
+# angle = "151.5 deg"                # east of north
+# rotation_measure = "3.3 rad / m2"  # needed to compare at other frequencies
+# fraction_index = -0.8              # optional: fraction proportional to wavelength^index
+# frequency_range = ["744 MHz", "1032 MHz"]  # optional: where the model applies
+# mjd = 60000                        # optional: epoch
 # reference = "..."
+#
+# [[source.polarisation]]            # or a table, interpolated in wavelength squared
+# frequency = ["1.05 GHz", "1.45 GHz"]
+# fraction = [0.056, 0.075]
+# angle = ["-14 deg", "-11 deg"]
+#
+# Each channel is compared with the model covering it that is nearest in time.
+# TL24 measured each source once, and several are blazars (e.g. PKS 1510-089,
+# AP Lib) whose polarisation can vary, so compare sources with each other.
 
 [[source]]
 name = "PKS 1934-638"
 aliases = ["1934-638", "J1939-6342"]
+ra = "19:39:25.025"
+dec = "-63:42:45.64"
 
 [[source.flux]]
-reference_frequency = "1 MHz"
+reference_frequency = "1.0 MHz"
 log_coefficients = [-30.7667, 26.4908, -7.0977, 0.605334]
 reference = "Reynolds 1994, ATNF Technical Document AT/39.3/040"
+
+[[source]]
+name = "J0059+0006"
+aliases = ["0056-001"]
+ra = "0:59:05.515"
+dec = "+0:06:51.62"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0376
+angle = "67.5 deg"
+rotation_measure = "-5.0 rad / m2"
+fraction_index = -0.68
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 59090.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2020-08-29; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J0108+0134"
+aliases = ["0106+013"]
+ra = "1:08:38.771"
+dec = "+1:35:00.32"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0388
+angle = "-86.5 deg"
+rotation_measure = "-8.1 rad / m2"
+fraction_index = 0.13
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 59090.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2020-08-29; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1051-2023"
+aliases = []
+ra = "10:51:32.165"
+dec = "-20:23:47.42"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.023
+angle = "59.8 deg"
+rotation_measure = "-5.6 rad / m2"
+fraction_index = -1.8
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 59090.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2020-08-29; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1239-1023"
+aliases = ["1237-101"]
+ra = "12:39:43.061"
+dec = "-10:23:28.69"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0251
+angle = "73.8 deg"
+rotation_measure = "1.4 rad / m2"
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1424-4913"
+aliases = ["1421-490"]
+ra = "14:24:32.240"
+dec = "-49:13:49.75"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0184
+angle = "-10.0 deg"
+rotation_measure = "9.6 rad / m2"
+fraction_index = 0.61
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1512-0906"
+aliases = ["1510-089"]
+ra = "15:12:50.533"
+dec = "-9:05:59.83"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0324
+angle = "36.8 deg"
+rotation_measure = "-11.4 rad / m2"
+fraction_index = -0.57
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1517-2422"
+aliases = ["1514-241", "AP Lib"]
+ra = "15:17:41.813"
+dec = "-24:22:19.48"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0335
+angle = "35.6 deg"
+rotation_measure = "-6.6 rad / m2"
+fraction_index = 0.13
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1550+0527"
+aliases = ["1548+056"]
+ra = "15:50:35.269"
+dec = "+5:27:10.45"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0177
+angle = "73.1 deg"
+rotation_measure = "-7.4 rad / m2"
+fraction_index = -0.07
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J1923-2104"
+aliases = ["1920-211"]
+ra = "19:23:32.190"
+dec = "-21:04:33.33"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0293
+angle = "-38.7 deg"
+rotation_measure = "8.5 rad / m2"
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "J2131-1207"
+aliases = ["2128-123"]
+ra = "21:31:35.262"
+dec = "-12:07:04.80"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0175
+angle = "-49.9 deg"
+rotation_measure = "5.5 rad / m2"
+fraction_index = 0.25
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 58714.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2019-08-19; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source]]
+name = "3C138"
+aliases = ["J0521+1638", "0518+165"]
+ra = "5:21:09.886"
+dec = "+16:38:22.05"
+
+[[source.polarisation]]
+reference_frequency = "1400.0 MHz"
+fraction = 0.0771
+angle = "-15.1 deg"
+rotation_measure = "-2.4 rad / m2"
+fraction_index = -0.83
+frequency_range = ["880.0 MHz", "1680.0 MHz"]
+mjd = 59090.0
+reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); MeerKAT 2020-08-29; ionosphere removed with RMextract, residual about 2 deg at 1.4 GHz"
+
+[[source.polarisation]]
+frequency = ["1.05 GHz", "1.45 GHz", "1.64 GHz", "1.95 GHz", "2.45 GHz", "2.95 GHz", "3.25 GHz", "4.5 GHz", "5.0 GHz", "6.5 GHz", "7.25 GHz", "8.1 GHz", "8.8 GHz", "12.8 GHz", "13.7 GHz", "14.6 GHz", "15.5 GHz", "18.1 GHz", "19.0 GHz", "22.4 GHz", "23.3 GHz", "36.5 GHz", "43.5 GHz"]
+fraction = [0.056, 0.075, 0.084, 0.09, 0.104, 0.107, 0.1, 0.1, 0.104, 0.098, 0.1, 0.104, 0.101, 0.084, 0.079, 0.077, 0.074, 0.067, 0.065, 0.067, 0.066, 0.066, 0.065]
+angle = ["-14.0 deg", "-11.0 deg", "-10.0 deg", "-10.0 deg", "-9.0 deg", "-10.0 deg", "-10.0 deg", "-11.0 deg", "-11.0 deg", "-12.0 deg", "-12.0 deg", "-10.0 deg", "-8.0 deg", "-7.0 deg", "-7.0 deg", "-8.0 deg", "-9.0 deg", "-12.0 deg", "-13.0 deg", "-16.0 deg", "-17.0 deg", "-24.0 deg", "-27.0 deg"]
+mjd = 55545.0
+reference = "Perley & Butler 2013, ApJS 206, 16, table 4; VLA, December 2010; 3C138 has varied since a flare in 2003"

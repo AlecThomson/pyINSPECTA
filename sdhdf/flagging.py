@@ -5,12 +5,15 @@ from __future__ import annotations
 import warnings
 from importlib import resources
 
+import astropy.units as u
 import numpy as np
 import pandas as pd
 import xarray as xr
 from astropy.stats import mad_std, sigma_clip
+from astropy.units import Quantity
 
-from sdhdf.constants import DATA_DIMS
+from sdhdf.attributes import parse_unit
+from sdhdf.averaging import samples_per_width
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 
@@ -49,7 +52,9 @@ def get_persistent_rfi(telescope: str = "Parkes") -> pd.DataFrame:
 def _or_flags(ds: xr.Dataset, new: xr.DataArray) -> xr.Dataset:
     flags = ds["flags"] | new
     flags.attrs = ds["flags"].attrs
-    return ds.assign(flags=flags.transpose(*[d for d in DATA_DIMS if d in flags.dims]))
+    return ds.assign(
+        flags=flags.transpose(*[d for d in definition().data_dims if d in flags.dims])
+    )
 
 
 def select_rfi(
@@ -88,40 +93,45 @@ def flag_persistent_rfi(
         xr.Dataset: Dataset with updated flags.
     """
     rfi = select_rfi(rfi, telescope=telescope, receiver=receiver)
-    freq = ds["frequency"]
+    freq_mhz = ds["frequency"] * parse_unit(
+        ds["frequency"].attrs.get("units"), "MHz"
+    ).to(u.MHz)
     mjd = ds["time"]
     have_mjd = bool(np.all(np.asarray(mjd) > 1000))  # real MJDs, not indices
-    new = xr.zeros_like(freq * mjd, dtype=bool)
-    for _, row in rfi.iterrows():
-        in_band = (freq >= row["freq0 MHz"]) & (freq <= row["freq1 MHz"])
+    new = xr.zeros_like(freq_mhz * mjd, dtype=bool)
+    for low, high, start, end in zip(
+        rfi["freq0 MHz"], rfi["freq1 MHz"], rfi["MJD0"], rfi["MJD1"], strict=True
+    ):
+        in_band = (freq_mhz >= low) & (freq_mhz <= high)
         if not bool(in_band.any()):
             continue
-        in_time = (mjd >= row["MJD0"]) & (mjd <= row["MJD1"]) if have_mjd else True
+        in_time = (mjd >= start) & (mjd <= end) if have_mjd else True
         new = new | (in_band & in_time)
     logger.info(f"Persistent RFI: flagged {float(new.mean()):.1%} of samples")
     return _or_flags(ds, new.transpose("time", "frequency"))
 
 
 def apply_box_filter(
-    spectrum: np.ndarray, sigma: float = 3, n_windows: int = 100
+    spectrum: np.ndarray, sigma: float = 3, window: int = 32
 ) -> np.ndarray:
     """Flag outliers in a 1-D spectrum by sigma-clipping in windows.
 
-    The spectrum is split into ``n_windows`` contiguous windows (all channels
-    are covered), and each window is iteratively sigma-clipped about its median
-    using the MAD-estimated standard deviation. NaNs are flagged.
+    The spectrum is split into contiguous windows of at least ``window``
+    channels (all channels are covered), and each window is iteratively
+    sigma-clipped about its median using the MAD-estimated standard
+    deviation. NaNs are flagged.
 
     Args:
         spectrum (np.ndarray): 1-D spectrum.
         sigma (float, optional): Clipping threshold. Defaults to 3.
-        n_windows (int, optional): Number of windows. Defaults to 100.
+        window (int, optional): Channels per window. Defaults to 32.
 
     Returns:
         np.ndarray: Boolean mask, True where flagged.
     """
     spectrum = np.asarray(spectrum)
     mask = np.zeros(spectrum.shape, dtype=bool)
-    n_windows = max(1, min(int(n_windows), spectrum.size))
+    n_windows = max(1, spectrum.size // max(1, int(window)))
     for idx in np.array_split(np.arange(spectrum.size), n_windows):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -132,22 +142,41 @@ def apply_box_filter(
     return mask
 
 
+def sigma_clip_window(ds: xr.Dataset, width: int | Quantity) -> int | None:
+    """Channels in each sigma-clip window, or None when too few to find outliers.
+
+    Args:
+        ds (xr.Dataset): Band dataset.
+        width (int | Quantity): Window width, as a number of channels or a
+            frequency width.
+
+    Returns:
+        int | None: Channels per window, or None below 10.
+    """
+    window = samples_per_width(ds, "frequency", width)
+    return window if window >= 10 else None
+
+
 def flag_sigma_clip(
     ds: xr.Dataset,
     sigma: float = 3,
-    n_windows: int = 100,
+    width: int | Quantity = 8 * u.MHz,
     polarisations: list[str] | None = None,
 ) -> xr.Dataset:
     """Flag outliers in each spectrum by windowed sigma-clipping.
 
     Each integration and polarisation is clipped separately (already-flagged
     samples are excluded); a channel is flagged in an integration if it is an
-    outlier in any of the chosen polarisations.
+    outlier in any of the chosen polarisations. The bandpass is not removed,
+    so windows must be narrow enough for it to be nearly flat, and hold
+    enough channels for the statistics: with fewer than 10 channels per
+    window the band is left unchanged, with a warning.
 
     Args:
         ds (xr.Dataset): Band dataset.
         sigma (float, optional): Clipping threshold. Defaults to 3.
-        n_windows (int, optional): Windows per spectrum. Defaults to 100.
+        width (int | Quantity, optional): Window width, as a number of
+            channels or a frequency width. Defaults to 8 MHz.
         polarisations (list[str], optional): Polarisation products to examine.
             Defaults to the direct products (AA, BB, ...) where identifiable,
             else all.
@@ -155,6 +184,15 @@ def flag_sigma_clip(
     Returns:
         xr.Dataset: Dataset with updated flags.
     """
+    window = sigma_clip_window(ds, width)
+    if window is None:
+        logger.warning(
+            f"Sigma-clip windows of {width} hold "
+            f"{samples_per_width(ds, 'frequency', width)} channels, too few to "
+            "find outliers, so no channels are flagged. Clip before averaging, "
+            "or pass a wider width."
+        )
+        return ds
     data = ds["data"]
     if polarisations is None:
         labels = [str(p) for p in ds["polarisation"].to_numpy()]
@@ -173,7 +211,7 @@ def flag_sigma_clip(
         vectorize=True,
         dask="parallelized",
         output_dtypes=[bool],
-        kwargs={"sigma": sigma, "n_windows": n_windows},
+        kwargs={"sigma": sigma, "window": window},
     )
     mask = mask.any(dim=[d for d in mask.dims if d not in ("time", "frequency")])
     return _or_flags(ds, mask.transpose("time", "frequency"))
