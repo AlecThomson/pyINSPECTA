@@ -273,11 +273,19 @@ def measure_source_stokes(
     """
     if source is None:
         source = calibration.find_scanned_source(first, sky)
+    duty_cycle = first.metadata.diode_duty_cycle
     bands = []
     for band in first.beams[0].subbands:
         key = (band.beam_label, band.label)
         arms = [band, second[band.beam_label][band.label]]
-        calibrated = [arm.calibrate(solutions[key], diode=diode) for arm in arms]
+        calibrated = [
+            arm.calibrate(
+                solutions[key],
+                duty_cycle=duty_cycle,
+                diode=diode,
+            )
+            for arm in arms
+        ]
         fits = [
             calibration.fit_cross_scan(arm.astronomy_dataset, source.position)
             for arm in calibrated

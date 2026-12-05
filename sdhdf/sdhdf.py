@@ -109,6 +109,24 @@ class MetaData:
     def receiver(self) -> str | None:
         return self._primary_header_value("RECEIVER")
 
+    @property
+    def diode_duty_cycle(self) -> float:
+        """Fraction of time the noise diode is on.
+
+        Read from ``CAL_DUTY_CYCLE`` in the instrument configuration, or 0.5
+        when the file does not record it.
+        """
+        for name in ("calibrator_instrument_configuration", "instrument_configuration"):
+            table = self.tables.get(name)
+            try:
+                fraction = float(table.get("CAL_DUTY_CYCLE")) if table else np.nan
+            except (TypeError, ValueError):
+                fraction = np.nan
+            if 0 < fraction < 1:
+                return fraction
+        logger.info("The file does not record the diode duty cycle; assuming 0.5")
+        return 0.5
+
     def _primary_header_value(self, column: str) -> str | None:
         primary_header = self.tables.get("primary_header")
         value = primary_header.get(column) if primary_header is not None else None
@@ -619,7 +637,7 @@ class SDHDF:
         self,
         solutions: Mapping[tuple[str, str], xr.Dataset],
         unit: str = "Jy",
-        duty_cycle: float = 0.5,
+        duty_cycle: float | None = None,
         diode: bool | None = None,
     ) -> SDHDF:
         """Flux calibrate every band, recording the solutions in the history.
@@ -631,7 +649,7 @@ class SDHDF:
                 e.g. from :func:`sdhdf.calibration.solve_flux_scales`.
             unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
-                Defaults to 0.5.
+                Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
             diode (bool, optional): Override whether the diode was on. None
                 (the default) detects it from the calibrator data.
 
@@ -649,6 +667,8 @@ class SDHDF:
         if missing:
             msg = f"No solution for {missing}"
             raise KeyError(msg)
+        if duty_cycle is None:
+            duty_cycle = self.metadata.diode_duty_cycle
         calibrated = self.map_subbands(
             lambda sb: sb.calibrate(
                 solutions[(sb.beam_label, sb.label)],
@@ -678,6 +698,7 @@ class SDHDF:
             {
                 "unit": unit,
                 "diode": str(diode),
+                "duty_cycle": f"{duty_cycle:.4g}",
                 "calibrator": ", ".join(sorted({a["calibrator"] for a in used})),
                 "flux_reference": ", ".join(
                     sorted({a["flux_reference"] for a in used})

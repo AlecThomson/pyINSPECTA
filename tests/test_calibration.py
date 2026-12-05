@@ -218,6 +218,42 @@ def test_apply_flux_calibration_tracks_gain_with_diode():
     assert aa == pytest.approx(1000 / 50 + 1.5, rel=5e-3)
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("sdhdf_v2.1.hdf", 0.49999443845),
+        ("sdhdf_v3.0.hdf", 0.5),
+        ("sdhdf_v4.0.hdf", 0.5),
+        ("sdhdf_template_v4.0.hdf", 0.5),
+    ],
+)
+def test_diode_duty_cycle_from_file(name, expected):
+    metadata = SDHDF.from_file(data_path(name)).metadata
+    assert metadata.diode_duty_cycle == pytest.approx(expected)
+
+
+def test_calibrate_uses_file_duty_cycle():
+    # The diode is on a quarter of the time, as the file records
+    cold = make_cold_sky(diode_jy=1.4)
+    target = _target()
+    step = (cold["on"] - cold["off"]).isel(time=0)
+    target["data"] = target["data"] + 0.25 * step.interp(
+        frequency=target["frequency"], kwargs={"fill_value": "extrapolate"}
+    )
+    metadata = SDHDF.from_file(data_path("sdhdf_v4.0.hdf")).metadata
+    configuration = metadata.tables["instrument_configuration"]
+    configuration.table = configuration.table.assign(CAL_DUTY_CYCLE=0.25)
+    sdhdf = SDHDF(
+        metadata, [Beam("beam_0", [SubBand("band_0", "beam_0", target, cold)])]
+    )
+    calibrated = sdhdf.calibrate({("beam_0", "band_0"): _solution()})
+    aa = calibrated["beam_0"]["band_0"].astronomy_dataset["data"].sel(polarisation="AA")
+    assert aa.to_numpy() == pytest.approx(1000 / 100 + 1.5, rel=5e-3)
+    assert '"duty_cycle": "0.25"' in " ".join(
+        calibrated.history.iloc[-1].to_numpy().astype(str)
+    )
+
+
 def test_apply_flux_calibration_kelvin():
     solution = _solution()
     jy = calibration.apply_flux_calibration(_target(), solution)["data"]
