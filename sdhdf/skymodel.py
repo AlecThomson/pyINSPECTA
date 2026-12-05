@@ -520,6 +520,11 @@ def integrate_beam_polarisation(
     its own rotation measure. Angles must be east of local north: SPICE-RACS
     DR2 angles need the correction of POSSUM-Collaboration/spice-racs-fix.
 
+    SPICE-RACS gives the polarisation at each component's peak pixel, and an
+    interferometer misses extended emission. For components larger than the
+    synthesised beam the fraction is therefore only a rough upper bound, and
+    the angle is the more reliable part of the result.
+
     Args:
         components (pd.DataFrame): SPICE-RACS rows with ``Name``, ``FTotI``
             (Jy), ``FracPol``, ``PolPA`` (deg), ``RM`` (rad/m2), ``refFreqPol``
