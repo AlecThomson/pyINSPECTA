@@ -567,9 +567,9 @@ def select_curve_set(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
     """The complete set of gain-elevation curves measured nearest in time to ``mjd``.
 
     A set is the curves measured on one date. It is complete when it spans
-    the frequencies of all the curves. Curves from different dates are never
-    mixed, since interpolating between them in frequency creates gain
-    structure that neither set has.
+    the frequencies of all the curves; if none is, the widest sets are used.
+    Curves from different dates are never mixed, since interpolating between
+    them in frequency creates gain structure that neither set has.
 
     Args:
         curves (pd.DataFrame): Result of :func:`load_gain_elevation_curves`.
@@ -581,6 +581,13 @@ def select_curve_set(curves: pd.DataFrame, mjd: float) -> pd.DataFrame:
     low, high = curves["frequency"].min(), curves["frequency"].max()
     spans = curves.groupby("mjd")["frequency"].agg(["min", "max"])
     complete = spans.index[(spans["min"] <= low) & (spans["max"] >= high)]
+    if complete.empty:
+        width = spans["max"] - spans["min"]
+        complete = spans.index[width == width.max()]
+        logger.warning(
+            f"No gain-elevation curve set spans {low:.0f}-{high:.0f} MHz; using "
+            "the widest, held flat beyond its frequencies"
+        )
     nearest = complete[np.argmin(np.abs(complete.to_numpy() - mjd))]
     chosen: pd.DataFrame = curves[curves["mjd"] == nearest]
     return chosen.sort_values("frequency")

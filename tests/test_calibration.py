@@ -735,6 +735,19 @@ def test_gain_elevation_curves():
     assert gain[:, 0] == pytest.approx(gain[:, 1])
 
 
+def test_gain_curves_without_a_complete_set(caplog):
+    curves = calibration.load_gain_elevation_curves()
+    march, october = Time("2023-03-01").mjd, Time("2023-10-01").mjd
+    # March without its 3968 MHz curve, October with only that one
+    partial = curves[
+        ((curves["mjd"] == march) & (curves["frequency"] < 3968))
+        | ((curves["mjd"] == october) & (curves["frequency"] == 3968))
+    ]
+    chosen = calibration.select_curve_set(partial, october)
+    assert set(chosen["mjd"]) == {march}
+    assert "No gain-elevation curve set spans" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("date", "expected"),
     [
