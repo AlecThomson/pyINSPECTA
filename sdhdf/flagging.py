@@ -274,9 +274,10 @@ def flag_aoflagger(ds: xr.Dataset, strategy: str | Path | None = None) -> xr.Dat
     time and averaged. The sky is removed with :func:`remove_sky_power` and
     AOFlagger flags what is left. This runs twice, so the second sky fit
     leaves out the RFI found in the first. RFI that is steady through the scan
-    looks like the bandpass and is left to :func:`flag_persistent_rfi`. Flag
-    at native resolution, before averaging: the bundled strategy needs many
-    channels to model the background.
+    looks like the bandpass and is left to :func:`flag_persistent_rfi`. While a
+    bright source crosses the beam, channels next to strong RFI may also be
+    flagged. Flag at native resolution, before averaging: the bundled strategy
+    needs many channels to model the background.
 
     Needs AOFlagger (``pip install sdhdf[aoflagger]``, Linux x86_64 only).
 
