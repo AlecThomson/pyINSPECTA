@@ -26,6 +26,11 @@ obs.average(frequency=8, time=2).write("uwl_240103_094343.hdf")
 The science target scan is averaged over 2 integrations and the off-source pointing
 over 8. The scans are not averaged in time.
 
+Averaging first has costs: the XY delays (21 and -14 ns in the two lowest bands)
+lose up to about 1% of the cross-hand signal across 4 MHz channels, and 4 MHz
+channels are too coarse for the sigma-clip flagger. Process native-resolution
+data before averaging.
+
 `calibrators.toml` holds the most recent ATCA calibrator database model of
 PKS 0407-658, and the SPICE-RACS polarisation of PKS 0043-424 corrected to
 local north and summed over the Parkes beam. SPICE-RACS gives peak-pixel

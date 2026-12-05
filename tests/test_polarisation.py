@@ -590,5 +590,5 @@ def test_smooth_leakage():
     assert error[:, 100].max() < 2e-3  # the RFI is gone
     assert smoothed.attrs == leakage.attrs
     np.testing.assert_allclose(smooth_leakage(leakage, 16), smoothed)
-    with pytest.raises(TypeError, match="number of channels"):
+    with pytest.raises(TypeError, match="number of samples"):
         smooth_leakage(leakage, 16.0)  # ty: ignore[invalid-argument-type]

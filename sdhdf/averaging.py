@@ -23,13 +23,33 @@ if TYPE_CHECKING:
     from xarray.computation.rolling import DataArrayCoarsen
 
 
-def samples_per_width(ds: xr.Dataset, dim: str, width: Quantity) -> int:
+def samples_per_width(ds: xr.Dataset, dim: str, width: int | Quantity) -> int:
     """Number of samples along ``dim`` spanning ``width``.
 
     The sample spacing is taken in the units recorded in the file: the
     frequency axis for ``frequency``, and ``INTEGRATION_TIME`` (or the MJD
     spacing) for ``time``.
+
+    Args:
+        ds (xr.Dataset): Dataset with the ``dim`` axis.
+        dim (str): ``"frequency"`` or ``"time"``.
+        width (int | Quantity): A number of samples, or a width with units.
+
+    Returns:
+        int: The number of samples, at least 1.
+
+    Raises:
+        TypeError: If ``width`` is a plain float, which would be ambiguous
+            between a count and a width.
     """
+    if isinstance(width, int | np.integer):
+        return int(width)
+    if not isinstance(width, Quantity):
+        msg = (
+            f"'{dim}' width must be a number of samples (int) or a width with "
+            f"units (e.g. astropy Quantity), got {width!r}"
+        )
+        raise TypeError(msg)
     if dim == "time" and "INTEGRATION_TIME" in ds.coords:
         integration_time = ds["INTEGRATION_TIME"]
         step = float(np.median(integration_time)) * parse_unit(
@@ -43,7 +63,7 @@ def samples_per_width(ds: xr.Dataset, dim: str, width: Quantity) -> int:
             ds[dim].attrs.get("units"), "MHz" if dim == "frequency" else "d"
         )
     n_samples = max(1, round(float((width / step).decompose())))
-    logger.info(f"Averaging {n_samples} samples along '{dim}' for a width of {width}")
+    logger.info(f"A width of {width} is {n_samples} samples along '{dim}'")
     return n_samples
 
 
@@ -253,16 +273,7 @@ def average(
     for dim, value in (("frequency", frequency), ("time", time)):
         if value is None:
             continue
-        if isinstance(value, Quantity):
-            n = samples_per_width(ds, dim, value)
-        elif isinstance(value, int | np.integer):
-            n = int(value)
-        else:
-            msg = (
-                f"'{dim}' must be a number of samples (int) or a width with units "
-                f"(e.g. astropy Quantity), got {value!r}"
-            )
-            raise TypeError(msg)
+        n = samples_per_width(ds, dim, value)
         if dim == "frequency" and "frequency_per_time" in ds.coords:
             ds = ds.drop_vars("frequency_per_time")
             logger.warning(

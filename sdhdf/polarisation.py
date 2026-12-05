@@ -47,6 +47,11 @@ def measure_xy_phase(
     adds its own phase and mixes U and V, so a warning is logged for
     channels above 3 GHz.
 
+    The phase winds with frequency at the XY delay, so averaging channels
+    first loses some correlated signal: delays of 21 and -14 ns lose 1.2% and
+    0.55% across 4 MHz channels of the PEGASUS example. Measure the phase and
+    convert to Stokes before averaging in frequency.
+
     Args:
         diode_counts (xr.DataArray): Diode on - off signal with ``CR`` and
             ``CI`` (polarisation, frequency).
@@ -415,13 +420,7 @@ def smooth_leakage(
     Raises:
         TypeError: If ``width`` is a plain float.
     """
-    if isinstance(width, Quantity):
-        n = samples_per_width(leakage.to_dataset(name="leakage"), "frequency", width)
-    elif isinstance(width, int | np.integer):
-        n = int(width)
-    else:
-        msg = f"width must be a number of channels (int) or a Quantity, got {width!r}"
-        raise TypeError(msg)
+    n = samples_per_width(leakage.to_dataset(name="leakage"), "frequency", width)
 
     def running_median(values: xr.DataArray) -> xr.DataArray:
         return values.rolling(frequency=n, center=True, min_periods=1).median()

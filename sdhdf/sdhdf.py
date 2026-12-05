@@ -21,7 +21,6 @@ from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
 from sdhdf import averaging, calibration, flagging, history, polarisation
-from sdhdf.attributes import parse_unit
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.reader import read_band, table_row
@@ -290,10 +289,15 @@ class SubBand:
             receiver=receiver,
         )
 
-    def flag_outliers(self, sigma: float = 3, n_windows: int = 100) -> SubBand:
-        """Flag outliers by windowed sigma clipping of each spectrum."""
+    def flag_outliers(
+        self, sigma: float = 3, width: int | Quantity = 8 * u.MHz
+    ) -> SubBand:
+        """Flag outliers by windowed sigma clipping of each spectrum.
+
+        See :func:`sdhdf.flagging.flag_sigma_clip`.
+        """
         return self.apply(
-            flagging.flag_sigma_clip, calibrator=False, sigma=sigma, n_windows=n_windows
+            flagging.flag_sigma_clip, calibrator=False, sigma=sigma, width=width
         )
 
     def average(
@@ -1041,13 +1045,18 @@ class SDHDF:
         )
 
     def auto_flag_rfi(
-        self, sigma: float = 3, n_windows: int = 100, flag_persistent: bool = True
+        self,
+        sigma: float = 3,
+        width: int | Quantity = 8 * u.MHz,
+        flag_persistent: bool = True,
     ) -> SDHDF:
         """Automatic flagging: persistent RFI, then windowed sigma clipping.
 
         Args:
             sigma (float, optional): Clipping threshold. Defaults to 3.
-            n_windows (int, optional): Windows per spectrum. Defaults to 100.
+            width (int | Quantity, optional): Window width, as a number of
+                channels or a frequency width (see
+                :func:`sdhdf.flagging.flag_sigma_clip`). Defaults to 8 MHz.
             flag_persistent (bool, optional): Flag persistent RFI first.
 
         Returns:
@@ -1055,12 +1064,12 @@ class SDHDF:
         """
         sdhdf = self.flag_persistent_rfi() if flag_persistent else self
         flagged = sdhdf.map_subbands(
-            lambda sb: sb.flag_outliers(sigma=sigma, n_windows=n_windows)
+            lambda sb: sb.flag_outliers(sigma=sigma, width=width)
         )
         return flagged.with_history(
             "sdhdf.auto_flag_rfi",
             "Flagged outliers by windowed sigma clipping",
-            {"sigma": sigma, "n_windows": n_windows},
+            {"sigma": sigma, "width": str(width)},
         )
 
     def average(
@@ -1092,30 +1101,23 @@ class SDHDF:
         )
 
     def decimate(
-        self, bins: float, axis: str = "frequency", use_median: bool = False
+        self, bins: int | Quantity, axis: str = "frequency", use_median: bool = False
     ) -> SDHDF:
         """Average along one axis. Prefer :meth:`average`.
 
         Args:
-            bins (float | int): If int, the number of samples to average. If
-                float, the width to average to, in the units of the axis
-                (seconds for time).
+            bins (int | Quantity): The number of samples to average, or the
+                width to average to.
             axis (str, optional): "frequency" or "time". Defaults to "frequency".
             use_median (bool, optional): Use the median. Defaults to False.
 
         Returns:
             SDHDF: Averaged copy.
+
+        Raises:
+            TypeError: If ``bins`` is a plain float.
         """
-        width: int | Quantity
-        if isinstance(bins, int):
-            width = bins
-        else:
-            unit: str | u.UnitBase = "s"
-            if axis == "frequency" and self.subbands:
-                frequency = self.subbands[0].astronomy_dataset["frequency"]
-                unit = parse_unit(frequency.attrs.get("units"), "MHz")
-            width = Quantity(bins, unit)
-        return self.average(**{axis: width}, method="median" if use_median else "mean")
+        return self.average(**{axis: bins}, method="median" if use_median else "mean")
 
     def write(
         self, filename: str | Path, overwrite: bool = False, progress: bool = True

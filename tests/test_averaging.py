@@ -182,8 +182,10 @@ def test_decimate_compat():
     sdhdf = SDHDF.from_file(data_path("sdhdf_v4.0.hdf"))
     assert sdhdf.decimate(4).subbands[0].astronomy_dataset.sizes["frequency"] == 64
     freq = sdhdf.subbands[0].astronomy_dataset["frequency"].to_numpy()
-    width = 4 * float(np.median(np.diff(freq)))  # float: width in the axis units
+    width = 4 * float(np.median(np.diff(freq))) * u.MHz
     assert sdhdf.decimate(width).subbands[0].astronomy_dataset.sizes["frequency"] == 64
+    with pytest.raises(TypeError, match="number of samples"):
+        sdhdf.decimate(width.value)
 
 
 def test_methods_return_new_objects():
