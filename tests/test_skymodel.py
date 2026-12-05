@@ -10,7 +10,7 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import pytest
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import SkyCoord, SkyOffsetFrame
 
 from sdhdf import skymodel
 from sdhdf.skymodel import (
@@ -20,6 +20,7 @@ from sdhdf.skymodel import (
     Source,
     TabulatedPolarisation,
     integrate_beam_polarisation,
+    rotate_to_local_north,
 )
 
 
@@ -252,6 +253,42 @@ def test_beam_polarisation():
     assert pol.rotation_measure.to_value(u.rad / u.m**2) == pytest.approx(0)
 
 
+def _component_near_field(field, d_ra, d_dec, **columns):
+    with resources.as_file(
+        resources.files("sdhdf.data") / "spice_racs_fields.csv"
+    ) as path:
+        fields = pd.read_csv(path, comment="#", index_col="FIELD_NAME")
+    ra0, dec0 = fields.loc[field, ["RA_DEG", "DEC_DEG"]]
+    row = {
+        "TileID": field,
+        "RAJ2000": ra0 + d_ra,
+        "DEJ2000": dec0 + d_dec,
+        "PolPA": 10.0,
+    }
+    return pd.DataFrame([row | columns]), (ra0, dec0)
+
+
+@pytest.mark.parametrize("field", ["RACS_0041-41", "RACS_1413-70", "RACS_0000+37"])
+def test_rotate_to_local_north_uses_the_boresight_frame(field):
+    components, (ra0, dec0) = _component_near_field(field, 3.0, -2.0)
+    # Boresight north is the latitude direction of a frame centred on the boresight
+    frame = SkyOffsetFrame(origin=SkyCoord(ra0, dec0, unit="deg"))
+    position = SkyCoord(components["RAJ2000"], components["DEJ2000"], unit="deg")[0]
+    offset = position.transform_to(frame)
+    up = SkyCoord(offset.lon, offset.lat + 1 * u.arcsec, frame=frame).icrs
+    expected = position.position_angle(up).to_value(u.deg)
+    rotated = rotate_to_local_north(components)["PolPA"].iloc[0]
+    assert (rotated - 10.0 - expected + 180) % 360 - 180 == pytest.approx(0, abs=1e-4)
+
+
+def test_rotate_to_local_north_checks_the_boresight():
+    components, _ = _component_near_field("RACS_0041-41", 1.0, 0.0, Sep=2.0)
+    with pytest.raises(ValueError, match="boresight"):
+        rotate_to_local_north(components)
+    with pytest.raises(KeyError):
+        rotate_to_local_north(components.assign(TileID="RACS_9999-99"))
+
+
 def test_beam_polarisation_rotates_to_reference():
     components = _components().iloc[[0]].assign(RM=20.0, refFreqPol=1.2e9)
     pol = integrate_beam_polarisation(components, 10 * u.arcmin, 1 * u.GHz)
@@ -339,3 +376,17 @@ def test_builtin_calibrators_match_sources():
         encoding="utf-8"
     )
     assert module.build_calibrators("vizier.cfa.harvard.edu") == shipped
+
+
+@pytest.mark.network
+def test_example_spice_racs_model_matches_source():
+    data = Path(__file__).parents[1] / "docs" / "examples" / "data"
+    spec = importlib.util.spec_from_file_location(
+        "spice_racs_model", data / "spice_racs_model.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shipped = (data / "calibrators.toml").read_text(encoding="utf-8")
+    assert module.pks_0043_424().to_toml() in shipped

@@ -31,7 +31,8 @@ PKS 0407-658, and the SPICE-RACS polarisation of PKS 0043-424 corrected to
 local north and summed over the Parkes beam. SPICE-RACS gives peak-pixel
 polarisation and its lobe components are several ASKAP beams across, so the
 model's 15% fraction is an upper bound (Parkes measures about 9.5%). Its angle
-is what calibrates.
+is what calibrates. `spice_racs_model.py` makes this entry: it needs internet
+access for VizieR and Sesame, and measures the beam from the PKS 0407-658 scan.
 
 `ionex/` holds the UQRG IONEX maps for 3 and 4 January 2024 used by spinifex for
 the ionospheric rotation measure.

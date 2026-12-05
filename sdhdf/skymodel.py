@@ -506,6 +506,55 @@ def fetch_atca_source(
     )
 
 
+def rotate_to_local_north(components: pd.DataFrame) -> pd.DataFrame:
+    """SPICE-RACS DR2 components with ``PolPA`` east of local north.
+
+    ASKAP measures angles from north at the field's boresight, the latitude
+    direction of a frame centred on it. Each angle is rotated by the angle from
+    local north to that direction at the component, as in
+    POSSUM-Collaboration/spice-racs-fix. Boresights are the RACS-low3 field
+    centres in ``sdhdf/data/spice_racs_fields.csv``.
+
+    Args:
+        components (pd.DataFrame): SPICE-RACS rows with ``TileID``,
+            ``RAJ2000``, ``DEJ2000`` and ``PolPA``, in degrees. If ``Sep``, the
+            catalogue's distance from the field centre, is present it is
+            checked against the boresight.
+
+    Returns:
+        pd.DataFrame: A copy with ``PolPA`` rotated.
+
+    Raises:
+        KeyError: If a tile is not a known field.
+        ValueError: If a boresight disagrees with ``Sep`` by more than 1 arcsec.
+    """
+    with resources.as_file(
+        resources.files("sdhdf.data") / "spice_racs_fields.csv"
+    ) as path:
+        fields = pd.read_csv(path, comment="#", index_col="FIELD_NAME")
+    boresight = fields.loc[list(components["TileID"].str.strip())]
+    ra0 = np.radians(boresight["RA_DEG"].to_numpy())
+    dec0 = np.radians(boresight["DEC_DEG"].to_numpy())
+    ra = np.radians(components["RAJ2000"].to_numpy(dtype=float))
+    dec = np.radians(components["DEJ2000"].to_numpy(dtype=float))
+    if "Sep" in components:
+        separation = SkyCoord(ra0, dec0, unit="rad").separation(
+            SkyCoord(ra, dec, unit="rad")
+        )
+        worst = np.max(np.abs(separation.deg - components["Sep"].to_numpy(dtype=float)))
+        if worst * 3600 > 1:
+            msg = (
+                f"A SPICE-RACS boresight is {worst * 3600:.1f} arcsec from the "
+                "catalogue's field centre; the field table may be for another epoch"
+            )
+            raise ValueError(msg)
+    gamma = np.arctan2(
+        np.sin(dec0) * np.sin(ra - ra0),
+        np.cos(dec) * np.cos(dec0) + np.sin(dec) * np.sin(dec0) * np.cos(ra - ra0),
+    )
+    return components.assign(PolPA=components["PolPA"] + np.degrees(gamma))
+
+
 def integrate_beam_polarisation(
     components: pd.DataFrame,
     beam_fwhm: Quantity,
@@ -517,8 +566,8 @@ def integrate_beam_polarisation(
 
     Components are weighted by a Gaussian beam centred on the search position
     and their Q and U are summed, each rotated to ``reference_frequency`` with
-    its own rotation measure. Angles must be east of local north: SPICE-RACS
-    DR2 angles need the correction of POSSUM-Collaboration/spice-racs-fix.
+    its own rotation measure. Angles must be east of local north, so pass
+    SPICE-RACS DR2 components through :func:`rotate_to_local_north` first.
 
     SPICE-RACS gives the polarisation at each component's peak pixel, and an
     interferometer misses extended emission. For components larger than the
