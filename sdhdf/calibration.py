@@ -412,8 +412,11 @@ def measure_count_scale(
     cal_frequency = (
         level["frequency"].to_numpy().astype(float) * _frequency_unit(calibrator)
     ).to_value(unit)
-    sky_values = sky.transpose("polarisation", "frequency").to_numpy()
-    cal_values = level.transpose("polarisation", "frequency").to_numpy()
+    with warnings.catch_warnings():
+        # Fully flagged channels give NaN
+        warnings.simplefilter("ignore", RuntimeWarning)
+        sky_values = sky.transpose("polarisation", "frequency").to_numpy()
+        cal_values = level.transpose("polarisation", "frequency").to_numpy()
     if measure_channel_width(calibrator).to_value(unit) >= measure_channel_width(
         astronomy
     ).to_value(unit):

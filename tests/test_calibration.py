@@ -346,6 +346,34 @@ def test_pointing_errors_of_real_file(parkes):
     )
 
 
+def test_recorded_pointing_of_real_files(test_file, parkes):
+    worst = SDHDF.from_file(test_file).check_pointing(parkes)
+    assert set(worst) == {"PARALLACTIC_ANGLE", "AZIMUTH_ANGLE", "ELEVATION_ANGLE"}
+    assert max(worst.values()) < 0.5
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "uwl_230407_091401.join.hdf",
+        "uwl_230407_091401.zoom.hdf",
+        "uwl_250104_134956.join.hdf",
+    ],
+)
+def test_count_scale_of_processed_pegasus_files(name):
+    # C INSPECTA flagged and averaged these, keeping the two count scales equal
+    assert SDHDF.from_file(data_path(name)).measure_count_scale() == pytest.approx(
+        1, abs=0.01
+    )
+
+
+def test_zoom_band_matched_across_files():
+    joined = SDHDF.from_file(data_path("uwl_230407_091401.join.hdf"))
+    zoom = SDHDF.from_file(data_path("uwl_230407_091401.zoom.hdf"))
+    assert joined.find_band_covering(zoom["beam_0"]["band_000"]).label == "band_006"
+
+
 @pytest.mark.parametrize(("shift", "error"), [(0.0, 0.0), (2.0, 2.0), (358.0, 2.0)])
 def test_check_pointing_warns(shift, error, caplog):
     obs = SDHDF.from_file(data_path("sdhdf_v3.0.hdf"))
