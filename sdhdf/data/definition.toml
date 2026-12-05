@@ -9,6 +9,12 @@
 # doi:10.25919/q1hf-8p06), Toomey et al. 2024 (A&C 47, 100804) tables 3 and 4,
 # and files written by the Parkes Medusa backend and by INSPECTA.
 
+# Definition version this package writes
+latest_version = "4.0"
+
+# Dimensions of data arrays, in SDHDF order
+data_dims = ["time", "polarisation", "frequency", "bin"]
+
 # Object names: canonical role -> candidate names, newest first
 
 # Relative to the file root

@@ -23,6 +23,8 @@ class Definition:
     names it has had, newest first. See ``definition.toml`` for details.
     """
 
+    latest_version: str
+    data_dims: tuple[str, ...]
     groups: Candidates
     file_tables: Candidates
     configuration_tables: Candidates
@@ -61,6 +63,8 @@ def definition() -> Definition:
     tables = data["tables"]
     datasets = data["datasets"]
     return Definition(
+        latest_version=data["latest_version"],
+        data_dims=tuple(data["data_dims"]),
         groups=_candidates(data["groups"]),
         file_tables=_candidates(tables["file"]),
         configuration_tables=_candidates(tables["configuration"]),

@@ -22,7 +22,6 @@ from matplotlib.axes import Axes
 
 from sdhdf import averaging, calibration, flagging, history, polarisation
 from sdhdf.attributes import parse_unit
-from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.reader import read_band, table_row
@@ -1023,6 +1022,6 @@ def upgrade(src: str | Path, dst: str | Path, overwrite: bool = False) -> None:
     sdhdf = SDHDF.from_file(src)
     sdhdf.with_history(
         "sdhdf.upgrade",
-        f"Converted from SDHDF {sdhdf.metadata.version} to {LATEST_VERSION}",
+        f"Converted from SDHDF {sdhdf.metadata.version} to {definition().latest_version}",
         {"src": str(src), "dst": str(dst)},
     ).write(dst, overwrite=overwrite)

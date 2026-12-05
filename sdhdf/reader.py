@@ -15,7 +15,6 @@ import xarray as xr
 from dask.array.core import normalize_chunks
 
 from sdhdf.attributes import decode_attrs, get_str_list, parse_unit
-from sdhdf.constants import DATA_DIMS
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.schema import canonical_dim, find_child, find_group, polarisation_labels
@@ -78,7 +77,7 @@ def _valid_labels(attrs: dict[str, Any], ndim: int) -> list[str] | None:
     if labels is None or len(labels) != ndim:
         return None
     labels = [canonical_dim(label) for label in labels]
-    if len(set(labels)) != ndim or not set(labels) <= {*DATA_DIMS, "beam"}:
+    if len(set(labels)) != ndim or not set(labels) <= {*definition().data_dims, "beam"}:
         return None
     return labels
 
@@ -103,7 +102,7 @@ def infer_data_dims(
         return labels
     defaults = {
         5: ["time", "beam", "polarisation", "frequency", "bin"],
-        4: list(DATA_DIMS),
+        4: list(definition().data_dims),
         3: ["time", "polarisation", "frequency"],
         2: ["time", "frequency"],
         1: ["frequency"],
@@ -137,7 +136,7 @@ def infer_aux_dims(
         candidates.append(data_dims)
     candidates += {
         5: [["time", "beam", "polarisation", "frequency", "bin"]],
-        4: [list(DATA_DIMS)],
+        4: [list(definition().data_dims)],
         3: [["time", "polarisation", "frequency"]],
         2: [["time", "frequency"]],
         1: [["frequency"], ["time"]],
@@ -317,6 +316,7 @@ def build_dataset(
     name: str,
 ) -> xr.Dataset:
     """Build a Dataset from data-like HDF5 datasets that share time and frequency axes."""
+    data_dims = definition().data_dims
     arrays: dict[str, xr.DataArray] = {}
     for var, dset in variables.items():
         attrs = decode_attrs(dset.attrs)
@@ -324,10 +324,10 @@ def build_dataset(
         arr = _squeeze_beam(
             xr.DataArray(read_lazy_array(dset, filename), dims=dims, name=var)
         )
-        missing = [d for d in DATA_DIMS if d not in arr.dims]
+        missing = [d for d in data_dims if d not in arr.dims]
         if missing:
             arr = arr.expand_dims(missing)
-        arr = arr.transpose(*DATA_DIMS)
+        arr = arr.transpose(*data_dims)
         if var == "binned":
             # The noise diode phase bins differ in number from the on/off bins
             arr = arr.rename(bin="cal_bin")
@@ -374,7 +374,7 @@ def build_dataset(
         polarisation_labels(band_row.get("POLARISATION_TYPE"), n_pol),
     )
 
-    sizes = {d: first.sizes[d] for d in DATA_DIMS}
+    sizes = {d: first.sizes[d] for d in data_dims}
     flags = read_flags_or_weights(flags_dataset, sizes, filename, f"{name}/flags")
     if flags is None:
         flags = xr.DataArray(

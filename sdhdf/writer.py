@@ -15,7 +15,6 @@ from dask.diagnostics import ProgressBar
 
 from sdhdf import history
 from sdhdf._version import version as __version__
-from sdhdf.constants import DATA_DIMS, LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.schema import polarisation_labels
@@ -142,10 +141,11 @@ def _to_4d(arr: xr.DataArray, rename_bin: str | None = None) -> xr.DataArray:
     """Order an array as (time, polarisation, frequency, bin), adding size-1 axes."""
     if rename_bin and rename_bin in arr.dims:
         arr = arr.rename({rename_bin: "bin"})
-    missing = [d for d in DATA_DIMS if d not in arr.dims]
+    data_dims = definition().data_dims
+    missing = [d for d in data_dims if d not in arr.dims]
     if missing:
         arr = arr.expand_dims(missing)
-    return arr.transpose(*DATA_DIMS)
+    return arr.transpose(*data_dims)
 
 
 def observation_parameters_table(ds: xr.Dataset) -> pd.DataFrame:
@@ -384,7 +384,7 @@ def write_sdhdf(
         tables["history"].table,
         history.generate_history_row(
             "sdhdf.write",
-            f"Written as SDHDF {LATEST_VERSION} by sdhdf (pyINSPECTA) {__version__}",
+            f"Written as SDHDF {definition().latest_version} by sdhdf (pyINSPECTA) {__version__}",
             {"filename": str(filename), "source_version": sdhdf.metadata.version},
         ),
     )
@@ -399,7 +399,7 @@ def write_sdhdf(
                 continue
             frame = table.table.copy()
             if name == "primary_header" and len(frame):
-                frame["HEADER_DEFINITION_VERSION"] = LATEST_VERSION
+                frame["HEADER_DEFINITION_VERSION"] = definition().latest_version
             if name == "software_versions":
                 frame = pd.concat(
                     [
@@ -441,4 +441,4 @@ def write_sdhdf(
                 scheduler="threads",
             )
     tmp.replace(filename)
-    logger.info(f"Wrote '{filename}' (SDHDF {LATEST_VERSION})")
+    logger.info(f"Wrote '{filename}' (SDHDF {definition().latest_version})")

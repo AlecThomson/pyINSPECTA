@@ -12,7 +12,6 @@ import xarray as xr
 from astropy.stats import mad_std, sigma_clip
 
 from sdhdf.attributes import parse_unit
-from sdhdf.constants import DATA_DIMS
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 
@@ -51,7 +50,9 @@ def get_persistent_rfi(telescope: str = "Parkes") -> pd.DataFrame:
 def _or_flags(ds: xr.Dataset, new: xr.DataArray) -> xr.Dataset:
     flags = ds["flags"] | new
     flags.attrs = ds["flags"].attrs
-    return ds.assign(flags=flags.transpose(*[d for d in DATA_DIMS if d in flags.dims]))
+    return ds.assign(
+        flags=flags.transpose(*[d for d in definition().data_dims if d in flags.dims])
+    )
 
 
 def select_rfi(

@@ -1,7 +1,7 @@
 # pyINSPECTA style guide
 
 - KISS: try the simpler way before anything complex.
-- No module-level constants unless they are shared across modules (those go in `sdhdf/constants.py`). Keep variables local to where they are used. Format details (names across SDHDF versions, renames) live in `sdhdf/data/definition.toml`.
+- No module-level constants. Keep variables local to where they are used. Format details (names across SDHDF versions, renames, the version written, dimension order) live in `sdhdf/data/definition.toml`.
 - Private (`_`) functions are for small helpers only.
 - The data objects (`SDHDF`, `Beam`, `SubBand`, `MetaData`) are dataclasses with methods. Read files with `from_file` classmethods. Processing methods return new objects and leave the original unchanged. Algorithms are plain functions on xarray objects. No `ThingDoer.do_thing()` classes.
 - Typing: `mypy --strict` for `sdhdf/`; tests are typed but not strict. `ty check sdhdf tests` must also pass.
