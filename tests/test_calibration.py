@@ -386,6 +386,21 @@ def test_apply_flux_calibration_kelvin():
     )
     ratio = (kelvin / jy).sel(polarisation="AA").isel(bin=0, time=0).to_numpy()
     assert ratio == pytest.approx(expected.value, rel=5e-3)
+    assert kelvin.attrs["TEMPERATURE_SCALE"] == "main beam"
+    assert "TEMPERATURE_SCALE" not in jy.attrs
+
+
+def test_kelvin_scale_is_named_in_the_file(tmp_path):
+    solutions = {("beam_0", "band_0"): _solution()}
+    calibrated = _sdhdf(_target()).calibrate(solutions, unit="K")
+    assert "main-beam brightness temperature" in " ".join(
+        calibrated.history.iloc[-1].to_numpy().astype(str)
+    )
+    calibrated.write(tmp_path / "kelvin.hdf")
+    data = SDHDF.from_file(tmp_path / "kelvin.hdf")["beam_0"]["band_0"]
+    attrs = data.astronomy_dataset["data"].attrs
+    assert attrs["TEMPERATURE_SCALE"] == "main beam"
+    assert attrs["units"] == "K"
 
 
 def test_unknown_unit():

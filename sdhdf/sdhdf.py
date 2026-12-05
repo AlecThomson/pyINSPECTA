@@ -339,7 +339,8 @@ class SubBand:
         Args:
             solution (xr.Dataset): Result of
                 :func:`sdhdf.calibration.measure_noise_diode_flux` for this band.
-            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam
+                brightness temperature. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to 0.5.
             diode (bool, optional): Override whether the diode was on. None
@@ -748,7 +749,8 @@ class SDHDF:
                 e.g. from :func:`sdhdf.calibration.solve_flux_scales`. Each
                 band uses the solution of its beam that covers most of its
                 channels (:func:`sdhdf.calibration.select_solution`).
-            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam
+                brightness temperature. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
             diode (bool, optional): Override whether the diode was on. None
@@ -807,7 +809,9 @@ class SDHDF:
         )
         return calibrated.with_history(
             "sdhdf.calibrate",
-            f"Flux calibrated to {unit}",
+            "Flux calibrated to main-beam brightness temperature (K)"
+            if unit == "K"
+            else f"Flux calibrated to {unit}",
             {
                 "unit": unit,
                 "diode": str(diode),

@@ -1130,6 +1130,8 @@ def compute_flux_scale(
         frequency_unit = _frequency_unit(solution)
         solid_angle = interpolate_to_frequency(solution["beam_solid_angle"], frequency)
         # Rayleigh-Jeans main-beam brightness temperature
+        # TODO: full-beam scale for emission wider than the main beam, which
+        # needs the beam efficiency and the stray radiation
         jy_to_k = (1 * u.Jy).to_value(
             u.K,
             equivalencies=u.brightness_temperature(
@@ -1213,7 +1215,9 @@ def apply_flux_calibration(
             and the diode's mean contribution is removed from the astronomy
             data. Without it, or if its diode signal is below 10% of that at
             calibration, the gain is assumed unchanged since calibration.
-        unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+        unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam brightness
+            temperature, marked by the ``TEMPERATURE_SCALE`` attribute.
+            Defaults to "Jy".
         duty_cycle (float, optional): Fraction of time the diode is on.
             Defaults to 0.5.
         diode (bool, optional): Whether the diode was on during the
@@ -1249,6 +1253,8 @@ def apply_flux_calibration(
     for key in ("UNIT", "unit"):
         if key in attrs:
             attrs[key] = unit
+    if unit == "K":
+        attrs["TEMPERATURE_SCALE"] = "main beam"
     return astronomy.assign(
         data=calibrated.transpose(*astronomy["data"].dims).assign_attrs(attrs)
     )
