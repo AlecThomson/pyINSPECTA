@@ -17,7 +17,6 @@ import xarray as xr
 from astropy.units import Quantity
 
 from sdhdf.attributes import parse_unit
-from sdhdf.constants import WRAPPING_ANGLES
 from sdhdf.logger import logger
 
 if TYPE_CHECKING:
@@ -75,7 +74,17 @@ def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
     coord = xr.DataArray(coord.variable, name=coord.name)  # without other coords
     if coord.name == "INTEGRATION_TIME" and dim == "time":  # summed, not averaged
         return coord.coarsen({dim: n}, boundary="trim").sum()
-    if coord.name in WRAPPING_ANGLES:
+    # Observation parameters that wrap at a full turn, in degrees when the
+    # file records no unit
+    wrapping_angles = (
+        "AZIMUTH_ANGLE",
+        "PARALLACTIC_ANGLE",
+        "HOUR_ANGLE",
+        "GALACTIC_LONGITUDE",
+        "RA_DEG",
+        "WIND_DIRECTION",
+    )
+    if coord.name in wrapping_angles:
         blocks = coord.coarsen({dim: n}, boundary="trim").construct(
             {dim: (dim, "sample")}
         )
