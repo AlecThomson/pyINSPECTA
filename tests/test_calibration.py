@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.time import Time
 from conftest import data_path
 
@@ -438,6 +438,19 @@ def test_calibrate_records_pointing_check(caplog):
     # The synthetic scan holds a fixed elevation of 60 deg
     assert "ELEVATION_ANGLE by up to" in caplog.text
     assert '"pointing_error_deg": "ELEVATION_ANGLE: ' in " ".join(
+        calibrated.history.iloc[-1].to_numpy().astype(str)
+    )
+
+
+def test_calibrate_continues_without_pointing_check(monkeypatch, caplog):
+    def unknown_site(name):
+        msg = f"Site '{name}' not in database"
+        raise KeyError(msg)
+
+    monkeypatch.setattr(EarthLocation, "of_site", unknown_site)
+    calibrated = _sdhdf(_target()).calibrate({("beam_0", "band_0"): _solution()})
+    assert "Skipped the pointing check" in caplog.text
+    assert '"pointing_error_deg": "not checked"' in " ".join(
         calibrated.history.iloc[-1].to_numpy().astype(str)
     )
 

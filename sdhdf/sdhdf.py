@@ -761,7 +761,8 @@ class SDHDF:
                 (the default) detects it from the calibrator data.
             location (EarthLocation, optional): The telescope, to check the
                 recorded pointing (:meth:`check_pointing`). Defaults to the
-                site of the file's telescope.
+                site of the file's telescope; if that is unknown, the check is
+                skipped with a warning.
 
         Returns:
             SDHDF: The calibrated copy.
@@ -773,7 +774,12 @@ class SDHDF:
             (sb.beam_label, sb.label): calibration.select_solution(solutions, sb)
             for sb in self.subbands
         }
-        pointing = self.check_pointing(location)
+        try:
+            pointing = self.check_pointing(location)
+        except (KeyError, ValueError, OSError) as error:
+            # An unknown site, unreadable RA/DEC or no network for the site list
+            logger.warning(f"Skipped the pointing check: {error}")
+            pointing = {}
         if duty_cycle is None:
             duty_cycle = self.metadata.diode_duty_cycle
         count_scale = (
