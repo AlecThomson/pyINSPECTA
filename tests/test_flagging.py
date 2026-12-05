@@ -120,6 +120,27 @@ def test_sigma_clip_skips_windows_of_too_few_channels(band, caplog):
         flagging.flag_sigma_clip(spiked, width=0.125)  # ty: ignore[invalid-argument-type]
 
 
+def test_auto_flag_records_skipped_clipping():
+    obs = SDHDF.from_file(data_path("uwl_250104_134956.join.hdf"))
+    # 0.5 MHz channels: 8 MHz windows hold 16 channels and 2 MHz windows 4
+    clipped = obs.auto_flag_rfi(flag_persistent=False)
+    assert clipped.history["PROCESS_DESCRIPTION"].iloc[-1] == (
+        "Flagged outliers by windowed sigma clipping"
+    )
+    skipped = obs.auto_flag_rfi(width=2 * u.MHz, flag_persistent=False)
+    assert skipped.history["PROCESS_DESCRIPTION"].iloc[-1] == (
+        "Skipped sigma clipping: too few channels per window"
+    )
+    # 62.5 kHz channels in band_005 and 0.49 kHz in the zoom band_006
+    mixed = SDHDF.from_file(data_path("uwl_230407_091401.join.hdf")).auto_flag_rfi(
+        width=0.5 * u.MHz, flag_persistent=False
+    )
+    assert mixed.history["PROCESS_DESCRIPTION"].iloc[-1] == (
+        "Flagged outliers by windowed sigma clipping, except in "
+        "beam_0/band_005 (too few channels per window)"
+    )
+
+
 def test_sdhdf_auto_flag_records_history():
     sdhdf = SDHDF.from_file(data_path("sdhdf_v3.0.hdf"))
     sdhdf = sdhdf.auto_flag_rfi()

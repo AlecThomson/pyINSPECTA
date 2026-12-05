@@ -1069,13 +1069,25 @@ class SDHDF:
             SDHDF: Flagged copy.
         """
         sdhdf = self.flag_persistent_rfi() if flag_persistent else self
+        skipped = [
+            f"{sb.beam_label}/{sb.label}"
+            for sb in sdhdf.subbands
+            if flagging.sigma_clip_window(sb.astronomy_dataset, width) is None
+        ]
         flagged = sdhdf.map_subbands(
             lambda sb: sb.flag_outliers(sigma=sigma, width=width)
         )
+        if len(skipped) == len(sdhdf.subbands):
+            description = "Skipped sigma clipping: too few channels per window"
+        elif skipped:
+            description = (
+                "Flagged outliers by windowed sigma clipping, except in "
+                f"{', '.join(skipped)} (too few channels per window)"
+            )
+        else:
+            description = "Flagged outliers by windowed sigma clipping"
         return flagged.with_history(
-            "sdhdf.auto_flag_rfi",
-            "Flagged outliers by windowed sigma clipping",
-            {"sigma": sigma, "width": str(width)},
+            "sdhdf.auto_flag_rfi", description, {"sigma": sigma, "width": str(width)}
         )
 
     def average(

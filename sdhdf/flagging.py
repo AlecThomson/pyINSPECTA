@@ -142,6 +142,21 @@ def apply_box_filter(
     return mask
 
 
+def sigma_clip_window(ds: xr.Dataset, width: int | Quantity) -> int | None:
+    """Channels in each sigma-clip window, or None when too few to find outliers.
+
+    Args:
+        ds (xr.Dataset): Band dataset.
+        width (int | Quantity): Window width, as a number of channels or a
+            frequency width.
+
+    Returns:
+        int | None: Channels per window, or None below 10.
+    """
+    window = samples_per_width(ds, "frequency", width)
+    return window if window >= 10 else None
+
+
 def flag_sigma_clip(
     ds: xr.Dataset,
     sigma: float = 3,
@@ -169,10 +184,11 @@ def flag_sigma_clip(
     Returns:
         xr.Dataset: Dataset with updated flags.
     """
-    window = samples_per_width(ds, "frequency", width)
-    if window < 10:
+    window = sigma_clip_window(ds, width)
+    if window is None:
         logger.warning(
-            f"Sigma-clip windows of {width} hold {window} channels, too few to "
+            f"Sigma-clip windows of {width} hold "
+            f"{samples_per_width(ds, 'frequency', width)} channels, too few to "
             "find outliers, so no channels are flagged. Clip before averaging, "
             "or pass a wider width."
         )
