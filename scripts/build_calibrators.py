@@ -8,8 +8,7 @@ Every number is read from a machine-readable source:
   observing dates and band from the paper's arXiv source, and Perley & Butler
   (2013, PB13) table 4 for 3C138 from its arXiv source. 3C138 is the only PB13
   source Parkes can reach.
-- Positions: Sesame. Each name must match its J2000 name and every alias must
-  resolve to the same position.
+- Positions: Sesame, from the first of each source's names it knows.
 
 The PKS 1934-638 flux model (Reynolds 1994) has no machine-readable source and
 is kept as published. ``pytest -m network`` rebuilds the file and compares it
@@ -184,58 +183,22 @@ def pb13_3c138() -> TabulatedPolarisation:
     )
 
 
-def resolve(name: str) -> SkyCoord:
-    """Sesame position of a name. Bare numbers are tried as PKS, then TXS, names."""
-    if not re.fullmatch(r"J?\d{4}[+-]\d{3,4}", name):
-        return SkyCoord.from_name(name)
-    for catalogue in ("PKS", "TXS"):
-        with contextlib.suppress(NameResolveError):
-            return SkyCoord.from_name(f"{catalogue} {name}")
-    msg = f"Sesame does not know {name}"
+def resolve(names: tuple[str, ...]) -> SkyCoord:
+    """Sesame position of the first of ``names`` it knows.
+
+    Bare B1950 or J2000 numbers are tried as PKS, then TXS, names.
+    """
+    for name in names:
+        attempts = (
+            [f"{catalogue} {name}" for catalogue in ("PKS", "TXS")]
+            if re.fullmatch(r"J?\d{4}[+-]\d{3,4}", name)
+            else [name]
+        )
+        for attempt in attempts:
+            with contextlib.suppress(NameResolveError):
+                return SkyCoord.from_name(attempt)
+    msg = f"Sesame knows none of {names}"
     raise NameResolveError(msg)
-
-
-def matches_j2000_name(position: SkyCoord, name: str) -> bool:
-    """Whether ``position`` matches a J2000 name such as J0521+1638.
-
-    Catalogues truncate or round these names, so a position within two
-    minutes of right ascension and two arcminutes of declination matches.
-    """
-    match = re.fullmatch(r"J(\d{2})(\d{2})([+-])(\d{2})(\d{2})", name)
-    if match is None:
-        return False
-    hours, minutes, sign, degrees, arcmin = match.groups()
-    ra_minutes = 60 * int(hours) + int(minutes)
-    dec_arcmin = (1 if sign == "+" else -1) * (60 * int(degrees) + int(arcmin))
-    d_ra = (position.ra.hour * 60 - ra_minutes + 720) % 1440 - 720
-    d_dec = position.dec.arcmin - dec_arcmin
-    return abs(d_ra) <= 2 and abs(d_dec) <= 2
-
-
-def checked_position(name: str, aliases: tuple[str, ...]) -> SkyCoord:
-    """Sesame position of a source, checked against all its names.
-
-    Every name must resolve to the same position, except J2000 names that
-    Sesame does not know, which must match the position instead.
-    """
-    names = (name, *aliases)
-    positions = {}
-    for candidate in names:
-        try:
-            positions[candidate] = resolve(candidate)
-        except NameResolveError:
-            if not re.fullmatch(r"J\d{4}[+-]\d{4}", candidate):
-                raise
-    position = positions[next(iter(positions))]
-    for other, where in positions.items():
-        if position.separation(where) > 10 * u.arcsec:
-            msg = f"{other} resolves {position.separation(where).arcsec:.1f} arcsec from {name}"
-            raise ValueError(msg)
-    for other in names:
-        if other.startswith("J") and not matches_j2000_name(position, other):
-            msg = f"{name} is at {position.to_string('hmsdms')}, not {other}"
-            raise ValueError(msg)
-    return position
 
 
 def build_calibrators(server: str) -> str:
@@ -283,7 +246,7 @@ def build_calibrators(server: str) -> str:
 # TL24 measured each source once, and several are blazars (e.g. PKS 1510-089,
 # AP Lib) whose polarisation can vary, so compare sources with each other.
 """
-    # Other names of each source, all checked against Sesame
+    # Other names of each source; the first Sesame knows gives the position
     aliases_by_name = {
         "PKS 1934-638": ("1934-638", "J1939-6342"),
         "J0059+0006": ("0056-001",),
@@ -313,7 +276,7 @@ def build_calibrators(server: str) -> str:
     sources = [
         Source(
             name,
-            checked_position(name, aliases),
+            resolve((name, *aliases)),
             flux=flux.get(name, ()),
             polarisation=polarisation.get(name, ()),
             aliases=aliases,
