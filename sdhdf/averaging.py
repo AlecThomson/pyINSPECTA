@@ -16,34 +16,77 @@ import numpy as np
 import xarray as xr
 from astropy.units import Quantity
 
+from sdhdf.attributes import parse_unit
 from sdhdf.logger import logger
 
 if TYPE_CHECKING:
     from xarray.computation.rolling import DataArrayCoarsen
 
 
-def samples_per_width(ds: xr.Dataset, dim: str, width: Quantity) -> int:
+def samples_per_width(ds: xr.Dataset, dim: str, width: int | Quantity) -> int:
     """Number of samples along ``dim`` spanning ``width``.
 
     The sample spacing is taken in the units recorded in the file: the
     frequency axis for ``frequency``, and ``INTEGRATION_TIME`` (or the MJD
     spacing) for ``time``.
+
+    Args:
+        ds (xr.Dataset): Dataset with the ``dim`` axis.
+        dim (str): ``"frequency"`` or ``"time"``.
+        width (int | Quantity): A number of samples, or a width with units.
+
+    Returns:
+        int: The number of samples, at least 1.
+
+    Raises:
+        TypeError: If ``width`` is a plain float, which would be ambiguous
+            between a count and a width.
     """
+    if isinstance(width, int | np.integer):
+        return int(width)
+    if not isinstance(width, Quantity):
+        msg = (
+            f"'{dim}' width must be a number of samples (int) or a width with "
+            f"units (e.g. astropy Quantity), got {width!r}"
+        )
+        raise TypeError(msg)
     if dim == "time" and "INTEGRATION_TIME" in ds.coords:
         integration_time = ds["INTEGRATION_TIME"]
-        step = float(np.median(integration_time)) * u.Unit(
-            integration_time.attrs.get("units", "s")
+        step = float(np.median(integration_time)) * parse_unit(
+            integration_time.attrs.get("units"), "s"
         )
     else:
         values = np.asarray(ds[dim], dtype=float)
         if values.size < 2:
             return 1
-        step = float(np.median(np.abs(np.diff(values)))) * u.Unit(
-            ds[dim].attrs.get("units", "MHz" if dim == "frequency" else "d")
+        step = float(np.median(np.abs(np.diff(values)))) * parse_unit(
+            ds[dim].attrs.get("units"), "MHz" if dim == "frequency" else "d"
         )
     n_samples = max(1, round(float((width / step).decompose())))
-    logger.info(f"Averaging {n_samples} samples along '{dim}' for a width of {width}")
+    logger.info(f"A width of {width} is {n_samples} samples along '{dim}'")
     return n_samples
+
+
+def mean_angle(angles: Quantity, axis: int | None = None) -> Quantity:
+    """Circular mean of angles.
+
+    The result keeps the convention of the input: in [0, 360) degrees when
+    every angle is non-negative, otherwise in (-180, 180].
+
+    Args:
+        angles (Quantity): Angles.
+        axis (int, optional): Axis to average over. Defaults to all of them.
+
+    Returns:
+        Quantity: The mean angle, in the unit of ``angles``.
+    """
+    radians = np.asarray(angles.to_value(u.rad), dtype=float)
+    mean = np.angle(np.mean(np.exp(1j * radians), axis=axis))
+    if np.all(radians[np.isfinite(radians)] >= 0):
+        mean = np.mod(mean, 2 * np.pi)
+        # mod of a tiny negative number rounds to exactly a full turn
+        mean = np.where(mean >= 2 * np.pi, 0.0, mean)
+    return (mean * u.rad).to(angles.unit)
 
 
 def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
@@ -51,6 +94,25 @@ def average_coordinate(coord: xr.DataArray, dim: str, n: int) -> xr.DataArray:
     coord = xr.DataArray(coord.variable, name=coord.name)  # without other coords
     if coord.name == "INTEGRATION_TIME" and dim == "time":  # summed, not averaged
         return coord.coarsen({dim: n}, boundary="trim").sum()
+    # Observation parameters that wrap at a full turn, in degrees when the
+    # file records no unit
+    wrapping_angles = (
+        "AZIMUTH_ANGLE",
+        "PARALLACTIC_ANGLE",
+        "HOUR_ANGLE",
+        "GALACTIC_LONGITUDE",
+        "RA_DEG",
+        "WIND_DIRECTION",
+    )
+    if coord.name in wrapping_angles:
+        blocks = coord.coarsen({dim: n}, boundary="trim").construct(
+            {dim: (dim, "sample")}
+        )
+        unit = parse_unit(coord.attrs.get("units"), "deg")
+        mean = mean_angle(
+            blocks.to_numpy() * unit, axis=blocks.get_axis_num("sample")
+        ).to_value(unit)
+        return xr.DataArray(mean.astype(coord.dtype), dims=coord.dims, name=coord.name)
     if np.issubdtype(coord.dtype, np.number) and not np.issubdtype(
         coord.dtype, np.integer
     ):
@@ -74,9 +136,13 @@ def average_coordinates(
     out = out.assign_coords(coords)
     if dim == "time" and {"MJD", "FRACTIONAL_MJD"} <= set(out.coords):
         mjd = np.asarray(out["time"], dtype=float)
+        attrs = out["FRACTIONAL_MJD"].attrs
+        fraction = ((mjd - np.floor(mjd)) * u.d).to_value(
+            parse_unit(attrs.get("units"), default="d")
+        )
         out = out.assign_coords(
             MJD=("time", np.floor(mjd).astype(np.int64), out["MJD"].attrs),
-            FRACTIONAL_MJD=("time", mjd - np.floor(mjd), out["FRACTIONAL_MJD"].attrs),
+            FRACTIONAL_MJD=("time", fraction, attrs),
         )
     return out
 
@@ -145,6 +211,38 @@ def average_dimension(ds: xr.Dataset, dim: str, n: int, method: str) -> xr.Datas
     return average_coordinates(ds, out, dim, n)
 
 
+def warn_rotation_within_blocks(
+    ds: xr.Dataset, n: int, limit: Quantity = 5 * u.deg
+) -> None:
+    """Warn when the parallactic angle strays more than ``limit`` within a block.
+
+    Cross products in the feed frame rotate with the parallactic angle, so
+    averaging them over a large change depolarises the sky signal.
+    """
+    if n <= 1 or "PARALLACTIC_ANGLE" not in ds.coords:
+        return
+    if "polarisation" not in ds.coords or "CR" not in ds["polarisation"].to_numpy():
+        return
+    angle = ds["PARALLACTIC_ANGLE"].to_numpy().astype(float) * parse_unit(
+        ds["PARALLACTIC_ANGLE"].attrs.get("units"), "deg"
+    )
+    n_blocks = angle.size // n
+    if n_blocks == 0:
+        return
+    blocks = angle[: n_blocks * n].reshape(n_blocks, n)
+    mean = mean_angle(blocks, axis=1)
+    deviation = np.abs(
+        (blocks - mean[:, None] + 180 * u.deg) % (360 * u.deg) - 180 * u.deg
+    )
+    spread = float(np.nanmax(deviation).to_value(u.deg))
+    if spread > limit.to_value(u.deg):
+        logger.warning(
+            f"The parallactic angle strays up to {spread:.1f} deg from its mean "
+            "within an averaging block, which depolarises AA, BB, CR and CI. "
+            "Convert to Stokes (to_stokes) before averaging in time."
+        )
+
+
 def average(
     ds: xr.Dataset,
     time: int | Quantity | None = None,
@@ -175,20 +273,13 @@ def average(
     for dim, value in (("frequency", frequency), ("time", time)):
         if value is None:
             continue
-        if isinstance(value, Quantity):
-            n = samples_per_width(ds, dim, value)
-        elif isinstance(value, int | np.integer):
-            n = int(value)
-        else:
-            msg = (
-                f"'{dim}' must be a number of samples (int) or a width with units "
-                f"(e.g. astropy Quantity), got {value!r}"
-            )
-            raise TypeError(msg)
+        n = samples_per_width(ds, dim, value)
         if dim == "frequency" and "frequency_per_time" in ds.coords:
             ds = ds.drop_vars("frequency_per_time")
             logger.warning(
                 "Dropping time-dependent frequencies when averaging channels."
             )
+        if dim == "time":
+            warn_rotation_within_blocks(ds, n)
         ds = average_dimension(ds, dim, n, method)
     return ds

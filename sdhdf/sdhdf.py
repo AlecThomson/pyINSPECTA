@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,6 @@ from dask.diagnostics import ProgressBar
 from matplotlib.axes import Axes
 
 from sdhdf import averaging, calibration, flagging, history, polarisation
-from sdhdf.constants import LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.reader import read_band, table_row
@@ -107,6 +106,24 @@ class MetaData:
     @property
     def receiver(self) -> str | None:
         return self._primary_header_value("RECEIVER")
+
+    @property
+    def diode_duty_cycle(self) -> float:
+        """Fraction of time the noise diode is on.
+
+        Read from ``CAL_DUTY_CYCLE`` in the instrument configuration, or 0.5
+        when the file does not record it.
+        """
+        for name in ("calibrator_instrument_configuration", "instrument_configuration"):
+            table = self.tables.get(name)
+            try:
+                fraction = float(table.get("CAL_DUTY_CYCLE")) if table else np.nan
+            except (TypeError, ValueError):
+                fraction = np.nan
+            if 0 < fraction < 1:
+                return fraction
+        logger.info("The file does not record the diode duty cycle; assuming 0.5")
+        return 0.5
 
     def _primary_header_value(self, column: str) -> str | None:
         primary_header = self.tables.get("primary_header")
@@ -272,10 +289,15 @@ class SubBand:
             receiver=receiver,
         )
 
-    def flag_outliers(self, sigma: float = 3, n_windows: int = 100) -> SubBand:
-        """Flag outliers by windowed sigma clipping of each spectrum."""
+    def flag_outliers(
+        self, sigma: float = 3, width: int | Quantity = 8 * u.MHz
+    ) -> SubBand:
+        """Flag outliers by windowed sigma clipping of each spectrum.
+
+        See :func:`sdhdf.flagging.flag_sigma_clip`.
+        """
         return self.apply(
-            flagging.flag_sigma_clip, calibrator=False, sigma=sigma, n_windows=n_windows
+            flagging.flag_sigma_clip, calibrator=False, sigma=sigma, width=width
         )
 
     def average(
@@ -321,7 +343,8 @@ class SubBand:
         Args:
             solution (xr.Dataset): Result of
                 :func:`sdhdf.calibration.measure_noise_diode_flux` for this band.
-            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+            unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam
+                brightness temperature. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
                 Defaults to 0.5.
             diode (bool, optional): Override whether the diode was on. None
@@ -403,6 +426,17 @@ class SubBand:
                 self.astronomy_dataset, rm
             ),
         )
+
+
+def _normalisation_factors(beams: list[Beam]) -> set[float]:
+    """Numeric NORMALISATION_FACTOR values of all data arrays (0.0 means unset)."""
+    factors = set()
+    for sb in (sb for beam in beams for sb in beam.subbands):
+        for ds in (sb.astronomy_dataset, sb.calibrator_dataset):
+            for arr in ds.data_vars.values() if ds is not None else ():
+                with suppress(KeyError, TypeError, ValueError):
+                    factors.add(float(arr.attrs["NORMALISATION_FACTOR"]))
+    return factors
 
 
 def _select_polarisation(ds: xr.Dataset, polarisation: int | str) -> xr.Dataset:
@@ -567,6 +601,13 @@ class SDHDF:
             metadata = MetaData.from_file(h5)
             beams = [Beam.from_file(h5, label) for label in beam_labels(h5)]
         logger.info(f"Read '{filename.name}' (SDHDF {metadata.version})")
+        factors = _normalisation_factors(beams) - {0.0, 1.0}
+        if factors:
+            logger.warning(
+                f"'{filename.name}' has NORMALISATION_FACTOR {sorted(factors)}. The "
+                "SDHDF definition describes a normalisation already applied, so the "
+                "data are left as they are."
+            )
         sdhdf = cls(metadata=metadata, beams=beams, filename=filename)
         return sdhdf.load(progress=progress) if in_memory else sdhdf
 
@@ -598,6 +639,27 @@ class SDHDF:
     def history(self) -> pd.DataFrame:
         return self.metadata.history.table
 
+    def find_band_covering(self, band: SubBand) -> SubBand:
+        """The band of ``band``'s beam here that covers most of its channels.
+
+        Args:
+            band (SubBand): A band, usually of another file.
+
+        Returns:
+            SubBand: The matching band of this file.
+
+        Raises:
+            KeyError: If no band covers any of its channels.
+        """
+        candidates = self[band.beam_label].subbands
+        index = calibration.find_covering(
+            band.astronomy_dataset["frequency"],
+            [sb.astronomy_dataset["frequency"] for sb in candidates],
+            f"{band.beam_label}/{band.label}",
+            f"'{self.filename.name}'" if self.filename else "the other file",
+        )
+        return candidates[index]
+
     def map_subbands(self, func: Callable[[SubBand], SubBand]) -> SDHDF:
         """Copy with ``func`` applied to every band of every beam."""
         beams = [
@@ -614,12 +676,73 @@ class SDHDF:
             self, metadata=self.metadata.with_history(process, description, arguments)
         )
 
+    def measure_count_scale(self, duty_cycle: float | None = None) -> float:
+        """Median over bands of the astronomy to calibrator count ratio.
+
+        See :func:`sdhdf.calibration.measure_count_scale`.
+
+        Args:
+            duty_cycle (float, optional): Fraction of time the diode is on.
+                Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
+
+        Returns:
+            float: The median ratio, or NaN if no band has calibrator data.
+        """
+        if duty_cycle is None:
+            duty_cycle = self.metadata.diode_duty_cycle
+        ratios = [
+            calibration.measure_count_scale(
+                sb.astronomy_dataset, sb.calibrator_dataset, duty_cycle
+            )
+            for sb in self.subbands
+            if sb.calibrator_dataset is not None and "on" in sb.calibrator_dataset
+        ]
+        finite = [r for r in ratios if np.isfinite(r)]
+        return float(np.median(finite)) if finite else float("nan")
+
+    def check_pointing(self, location: EarthLocation | None = None) -> dict[str, float]:
+        """Compare the recorded pointing angles with those from time and position.
+
+        Warns when any differs by more than 0.5 deg
+        (:func:`sdhdf.calibration.measure_pointing_errors`).
+
+        Args:
+            location (EarthLocation, optional): The telescope. Defaults to the
+                site of the file's telescope.
+
+        Returns:
+            dict: Largest absolute difference in deg of each recorded angle.
+        """
+        if location is None:
+            location = EarthLocation.of_site(self.metadata.telescope or "Parkes")
+        worst: dict[str, float] = {}
+        for beam in self.beams:
+            ds = beam.subbands[0].astronomy_dataset
+            if not {"RIGHT_ASCENSION", "DECLINATION"} <= set(ds.coords):
+                continue
+            errors = calibration.measure_pointing_errors(ds, location)
+            for name, error in errors.items():
+                largest = float(np.nanmax(np.abs(error.to_numpy())))
+                worst[str(name)] = max(worst.get(str(name), 0.0), largest)
+        off = [
+            f"{name} by up to {value:.2g} deg"
+            for name, value in worst.items()
+            if value > 0.5
+        ]
+        if off:
+            logger.warning(
+                f"The recorded {', '.join(off)} differ from the values computed "
+                "from time and position. Calibration uses the recorded values."
+            )
+        return worst
+
     def calibrate(
         self,
         solutions: Mapping[tuple[str, str], xr.Dataset],
         unit: str = "Jy",
-        duty_cycle: float = 0.5,
+        duty_cycle: float | None = None,
         diode: bool | None = None,
+        location: EarthLocation | None = None,
     ) -> SDHDF:
         """Flux calibrate every band, recording the solutions in the history.
 
@@ -627,36 +750,60 @@ class SDHDF:
 
         Args:
             solutions (Mapping): Solution for each (beam label, band label),
-                e.g. from :func:`sdhdf.calibration.solve_flux_scales`.
-            unit (str, optional): ``"Jy"`` or ``"K"``. Defaults to "Jy".
+                e.g. from :func:`sdhdf.calibration.solve_flux_scales`. Each
+                band uses the solution of its beam that covers most of its
+                channels (:func:`sdhdf.calibration.select_solution`).
+            unit (str, optional): ``"Jy"``, or ``"K"`` for main-beam
+                brightness temperature. Defaults to "Jy".
             duty_cycle (float, optional): Fraction of time the diode is on.
-                Defaults to 0.5.
+                Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
             diode (bool, optional): Override whether the diode was on. None
                 (the default) detects it from the calibrator data.
+            location (EarthLocation, optional): The telescope, to check the
+                recorded pointing (:meth:`check_pointing`). Defaults to the
+                site of the file's telescope.
 
         Returns:
             SDHDF: The calibrated copy.
 
         Raises:
-            KeyError: If a band has no solution.
+            KeyError: If no solution covers a band.
         """
-        missing = [
-            (sb.beam_label, sb.label)
+        matched = {
+            (sb.beam_label, sb.label): calibration.select_solution(solutions, sb)
             for sb in self.subbands
-            if (sb.beam_label, sb.label) not in solutions
-        ]
-        if missing:
-            msg = f"No solution for {missing}"
-            raise KeyError(msg)
+        }
+        pointing = self.check_pointing(location)
+        if duty_cycle is None:
+            duty_cycle = self.metadata.diode_duty_cycle
+        count_scale = (
+            float("nan") if diode is False else self.measure_count_scale(duty_cycle)
+        )
+        if abs(count_scale - 1) > 0.1:
+            steps = list(
+                dict.fromkeys(self.history.get("PROCESS", pd.Series()).astype(str))
+            )
+            logger.warning(
+                f"Astronomy counts are {count_scale:.3g} times the calibrator counts "
+                "(median over bands), where they should be equal. Calibration "
+                "subtracts the diode, measured in calibrator counts, from the "
+                "astronomy counts, so the result will be wrong. The file records "
+                f"these processing steps: {', '.join(steps) or 'none'}."
+            )
         calibrated = self.map_subbands(
             lambda sb: sb.calibrate(
-                solutions[(sb.beam_label, sb.label)],
+                matched[(sb.beam_label, sb.label)],
                 unit=unit,
                 duty_cycle=duty_cycle,
                 diode=diode,
             )
         )
-        used = [solutions[(sb.beam_label, sb.label)].attrs for sb in self.subbands]
+        used = [solution.attrs for solution in matched.values()]
+        curve_dates = {
+            solution["relative_gain"].attrs.get("curve_date", "unknown")
+            for solution in matched.values()
+            if "relative_gain" in solution
+        }
         transferred = sorted(
             {
                 f"{a['transferred_to_mjd']:.5f}"
@@ -666,10 +813,18 @@ class SDHDF:
         )
         return calibrated.with_history(
             "sdhdf.calibrate",
-            f"Flux calibrated to {unit}",
+            "Flux calibrated to main-beam brightness temperature (K)"
+            if unit == "K"
+            else f"Flux calibrated to {unit}",
             {
                 "unit": unit,
                 "diode": str(diode),
+                "duty_cycle": f"{duty_cycle:.4g}",
+                "count_scale": f"{count_scale:.4g}",
+                "pointing_error_deg": ", ".join(
+                    f"{name}: {value:.2g}" for name, value in pointing.items()
+                )
+                or "not checked",
                 "calibrator": ", ".join(sorted({a["calibrator"] for a in used})),
                 "flux_reference": ", ".join(
                     sorted({a["flux_reference"] for a in used})
@@ -678,6 +833,7 @@ class SDHDF:
                     sorted({f"{a['scan_mjd']:.5f}" for a in used})
                 ),
                 "elevation_corrected": str(all("elevation" in a for a in used)),
+                "gain_curves": ", ".join(sorted(curve_dates)) or "none",
                 "transferred_to_mjd": ", ".join(transferred) or "none",
             },
         )
@@ -696,7 +852,8 @@ class SDHDF:
 
         Args:
             solutions (Mapping): Solution for each (beam label, band label),
-                with the diode ``counts``.
+                with the diode ``counts``, matched to bands as in
+                :meth:`calibrate`.
             feed_angle (Quantity, optional): Position angle of receptor A from
                 the vertical. Defaults to 45 deg.
             diode (bool, optional): Override whether the diode was on.
@@ -712,7 +869,7 @@ class SDHDF:
         """
         stokes = self.map_subbands(
             lambda sb: sb.to_stokes(
-                solutions[(sb.beam_label, sb.label)],
+                calibration.select_solution(solutions, sb),
                 feed_angle,
                 diode,
                 leakage,
@@ -888,13 +1045,18 @@ class SDHDF:
         )
 
     def auto_flag_rfi(
-        self, sigma: float = 3, n_windows: int = 100, flag_persistent: bool = True
+        self,
+        sigma: float = 3,
+        width: int | Quantity = 8 * u.MHz,
+        flag_persistent: bool = True,
     ) -> SDHDF:
         """Automatic flagging: persistent RFI, then windowed sigma clipping.
 
         Args:
             sigma (float, optional): Clipping threshold. Defaults to 3.
-            n_windows (int, optional): Windows per spectrum. Defaults to 100.
+            width (int | Quantity, optional): Window width, as a number of
+                channels or a frequency width (see
+                :func:`sdhdf.flagging.flag_sigma_clip`). Defaults to 8 MHz.
             flag_persistent (bool, optional): Flag persistent RFI first.
 
         Returns:
@@ -902,12 +1064,12 @@ class SDHDF:
         """
         sdhdf = self.flag_persistent_rfi() if flag_persistent else self
         flagged = sdhdf.map_subbands(
-            lambda sb: sb.flag_outliers(sigma=sigma, n_windows=n_windows)
+            lambda sb: sb.flag_outliers(sigma=sigma, width=width)
         )
         return flagged.with_history(
             "sdhdf.auto_flag_rfi",
             "Flagged outliers by windowed sigma clipping",
-            {"sigma": sigma, "n_windows": n_windows},
+            {"sigma": sigma, "width": str(width)},
         )
 
     def average(
@@ -939,30 +1101,23 @@ class SDHDF:
         )
 
     def decimate(
-        self, bins: float, axis: str = "frequency", use_median: bool = False
+        self, bins: int | Quantity, axis: str = "frequency", use_median: bool = False
     ) -> SDHDF:
         """Average along one axis. Prefer :meth:`average`.
 
         Args:
-            bins (float | int): If int, the number of samples to average. If
-                float, the width to average to, in the units of the axis
-                (seconds for time).
+            bins (int | Quantity): The number of samples to average, or the
+                width to average to.
             axis (str, optional): "frequency" or "time". Defaults to "frequency".
             use_median (bool, optional): Use the median. Defaults to False.
 
         Returns:
             SDHDF: Averaged copy.
+
+        Raises:
+            TypeError: If ``bins`` is a plain float.
         """
-        width: int | Quantity
-        if isinstance(bins, int):
-            width = bins
-        else:
-            unit = "s"
-            if axis == "frequency" and self.subbands:
-                frequency = self.subbands[0].astronomy_dataset["frequency"]
-                unit = frequency.attrs.get("units", "MHz")
-            width = Quantity(bins, unit)
-        return self.average(**{axis: width}, method="median" if use_median else "mean")
+        return self.average(**{axis: bins}, method="median" if use_median else "mean")
 
     def write(
         self, filename: str | Path, overwrite: bool = False, progress: bool = True
@@ -993,6 +1148,6 @@ def upgrade(src: str | Path, dst: str | Path, overwrite: bool = False) -> None:
     sdhdf = SDHDF.from_file(src)
     sdhdf.with_history(
         "sdhdf.upgrade",
-        f"Converted from SDHDF {sdhdf.metadata.version} to {LATEST_VERSION}",
+        f"Converted from SDHDF {sdhdf.metadata.version} to {definition().latest_version}",
         {"src": str(src), "dst": str(dst)},
     ).write(dst, overwrite=overwrite)

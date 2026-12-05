@@ -16,6 +16,10 @@ import sys
 class _DefaultHandler(logging.StreamHandler):  # type: ignore[type-arg]
     """Print messages unless the root logger has handlers of its own."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFormatter(logging.Formatter("%(name)s - %(levelname)s: %(message)s"))
+
     def emit(self, record: logging.LogRecord) -> None:
         if not logging.getLogger().handlers:
             self.stream = sys.stderr  # stderr may be replaced (e.g. by Jupyter)
@@ -24,9 +28,7 @@ class _DefaultHandler(logging.StreamHandler):  # type: ignore[type-arg]
 
 logger = logging.getLogger("sdhdf")
 logger.setLevel(logging.INFO)
-_handler = _DefaultHandler()
-_handler.setFormatter(logging.Formatter("%(name)s - %(levelname)s: %(message)s"))
-logger.addHandler(_handler)
+logger.addHandler(_DefaultHandler())
 
 
 def set_verbosity(level: int | str = logging.INFO) -> None:

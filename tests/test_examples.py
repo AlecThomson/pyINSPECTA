@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import runpy
 import shutil
 from pathlib import Path
@@ -9,26 +8,18 @@ import nbconvert
 import nbformat
 import pytest
 
-# Make Jupyter happy
-os.environ["JUPYTER_PLATFORM_DIRS"] = "1"
 
-# Define the directory containing your example scripts
-EXAMPLES_DIR = Path("docs/examples").resolve()
-
-
-# Discover all Python files in the examples directory
-example_scripts = list(EXAMPLES_DIR.glob("*.py"))
-
-# Discover all Jupyter notebooks in the examples directory
-example_notebooks = list(EXAMPLES_DIR.glob("*.ipynb"))
+def examples(pattern: str) -> list[Path]:
+    return sorted(Path("docs/examples").resolve().glob(pattern))
 
 
 @pytest.mark.filterwarnings("ignore:'datfix' made the change")
-@pytest.mark.parametrize("notebook", example_notebooks, ids=lambda nb: nb.name)
+@pytest.mark.parametrize("notebook", examples("*.ipynb"), ids=lambda nb: nb.name)
 def test_example_notebook(notebook: Path, tmpdir, monkeypatch):
     """Run Jupyter notebook and ensure it executes without errors."""
+    # Opt in to Jupyter's new path layout, which silences its migration warning
+    monkeypatch.setenv("JUPYTER_PLATFORM_DIRS", "1")
     if notebook.name == "pegasus.ipynb":
-        pytest.importorskip("rm_lite")
         pytest.importorskip("spinifex")
     # Notebooks read their data relative to their own directory, as in the docs
     monkeypatch.chdir(notebook.parent)
@@ -47,7 +38,7 @@ def test_example_notebook(notebook: Path, tmpdir, monkeypatch):
 
 
 @pytest.mark.filterwarnings("ignore:'datfix' made the change")
-@pytest.mark.parametrize("script", example_scripts, ids=lambda s: s.name)
+@pytest.mark.parametrize("script", examples("*.py"), ids=lambda s: s.name)
 def test_example_script(script, tmpdir):
     """Run example script using runpy and ensure it executes without errors."""
     # copy script to temporary directory for write access

@@ -15,15 +15,12 @@ from dask.diagnostics import ProgressBar
 
 from sdhdf import history
 from sdhdf._version import version as __version__
-from sdhdf.constants import DATA_DIMS, LATEST_VERSION
 from sdhdf.definition import definition
 from sdhdf.logger import logger
 from sdhdf.schema import polarisation_labels
 
 if TYPE_CHECKING:
     from sdhdf.sdhdf import SDHDF, Beam, SubBand
-
-PendingWrites = list[tuple[da.Array, h5py.Dataset]]
 
 
 def compound_attr(
@@ -123,7 +120,7 @@ def write_array(
     name: str,
     arr: xr.DataArray,
     dtype: type[np.generic],
-    pending: PendingWrites,
+    pending: list[tuple[da.Array, h5py.Dataset]],
 ) -> h5py.Dataset:
     """Create a dataset for a DataArray; dask arrays are added to ``pending`` to store later."""
     data = arr.data
@@ -142,10 +139,11 @@ def _to_4d(arr: xr.DataArray, rename_bin: str | None = None) -> xr.DataArray:
     """Order an array as (time, polarisation, frequency, bin), adding size-1 axes."""
     if rename_bin and rename_bin in arr.dims:
         arr = arr.rename({rename_bin: "bin"})
-    missing = [d for d in DATA_DIMS if d not in arr.dims]
+    data_dims = definition().data_dims
+    missing = [d for d in data_dims if d not in arr.dims]
     if missing:
         arr = arr.expand_dims(missing)
-    return arr.transpose(*DATA_DIMS)
+    return arr.transpose(*data_dims)
 
 
 def observation_parameters_table(ds: xr.Dataset) -> pd.DataFrame:
@@ -179,7 +177,7 @@ def write_data_group(
     ds: xr.Dataset,
     variables: dict[str, str],
     description: str,
-    pending: PendingWrites,
+    pending: list[tuple[da.Array, h5py.Dataset]],
 ) -> None:
     """Write an astronomy or calibrator data group (data, frequency, flags, weights)."""
     _set_class(group, "sdhdf_data", description)
@@ -270,7 +268,9 @@ def band_parameters_row(
     return row
 
 
-def write_beam(h5: h5py.File, beam: Beam, pending: PendingWrites) -> None:
+def write_beam(
+    h5: h5py.File, beam: Beam, pending: list[tuple[da.Array, h5py.Dataset]]
+) -> None:
     """Write a beam group: its bands and band_parameters tables."""
     group = h5.create_group(beam.label)
     _set_class(
@@ -300,7 +300,9 @@ def write_beam(h5: h5py.File, beam: Beam, pending: PendingWrites) -> None:
         )
 
 
-def write_band(beam_group: h5py.Group, sb: SubBand, pending: PendingWrites) -> None:
+def write_band(
+    beam_group: h5py.Group, sb: SubBand, pending: list[tuple[da.Array, h5py.Dataset]]
+) -> None:
     """Write a band group: astronomy data, calibrator data and observation metadata."""
     group = beam_group.create_group(sb.label)
     _set_class(
@@ -343,7 +345,9 @@ def write_band(beam_group: h5py.Group, sb: SubBand, pending: PendingWrites) -> N
 
 
 def _coord_units(ds: xr.Dataset) -> dict[str, str]:
-    return {
+    # observation_parameters_table writes MJD and FRACTIONAL_MJD in days when the
+    # data have none
+    return {"MJD": "d", "FRACTIONAL_MJD": "d"} | {
         str(name): c.attrs["units"]
         for name, c in ds.coords.items()
         if "units" in c.attrs
@@ -382,7 +386,7 @@ def write_sdhdf(
         tables["history"].table,
         history.generate_history_row(
             "sdhdf.write",
-            f"Written as SDHDF {LATEST_VERSION} by sdhdf (pyINSPECTA) {__version__}",
+            f"Written as SDHDF {definition().latest_version} by sdhdf (pyINSPECTA) {__version__}",
             {"filename": str(filename), "source_version": sdhdf.metadata.version},
         ),
     )
@@ -397,7 +401,7 @@ def write_sdhdf(
                 continue
             frame = table.table.copy()
             if name == "primary_header" and len(frame):
-                frame["HEADER_DEFINITION_VERSION"] = LATEST_VERSION
+                frame["HEADER_DEFINITION_VERSION"] = definition().latest_version
             if name == "software_versions":
                 frame = pd.concat(
                     [
@@ -426,7 +430,7 @@ def write_sdhdf(
             if name.endswith("configuration"):
                 write_table(config, name, table.table, units=table.units)
 
-        pending: PendingWrites = []
+        pending: list[tuple[da.Array, h5py.Dataset]] = []
         for beam in sdhdf.beams:
             write_beam(h5, beam, pending)
         # Local threads: open h5py files can't be sent to other processes
@@ -439,4 +443,4 @@ def write_sdhdf(
                 scheduler="threads",
             )
     tmp.replace(filename)
-    logger.info(f"Wrote '{filename}' (SDHDF {LATEST_VERSION})")
+    logger.info(f"Wrote '{filename}' (SDHDF {definition().latest_version})")
