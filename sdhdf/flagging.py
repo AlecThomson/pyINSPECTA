@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from importlib import resources
+from pathlib import Path
 
 import astropy.units as u
 import numpy as np
@@ -157,6 +158,15 @@ def sigma_clip_window(ds: xr.Dataset, width: int | Quantity) -> int | None:
     return window if window >= 10 else None
 
 
+def direct_polarisations(ds: xr.Dataset) -> list[str]:
+    """The direct products (AA, BB, ...) where identifiable, else all polarisations."""
+    labels = [str(p) for p in ds["polarisation"].to_numpy()]
+    direct = [
+        p for p in labels if p in ("AA", "BB", "AA+BB", "XX", "YY", "RR", "LL", "I")
+    ]
+    return direct or labels
+
+
 def flag_sigma_clip(
     ds: xr.Dataset,
     sigma: float = 3,
@@ -193,14 +203,7 @@ def flag_sigma_clip(
             "or pass a wider width."
         )
         return ds
-    data = ds["data"]
-    if polarisations is None:
-        labels = [str(p) for p in ds["polarisation"].to_numpy()]
-        direct = [
-            p for p in labels if p in ("AA", "BB", "AA+BB", "XX", "YY", "RR", "LL", "I")
-        ]
-        polarisations = direct or labels
-    data = data.sel(polarisation=polarisations)
+    data = ds["data"].sel(polarisation=polarisations or direct_polarisations(ds))
     data = data.where(~ds["flags"])
     data = data.chunk({"frequency": -1}) if data.chunks else data
     mask = xr.apply_ufunc(
@@ -215,3 +218,112 @@ def flag_sigma_clip(
     )
     mask = mask.any(dim=[d for d in mask.dims if d not in ("time", "frequency")])
     return _or_flags(ds, mask.transpose("time", "frequency"))
+
+
+def remove_sky_power(power: np.ndarray, flags: np.ndarray) -> np.ndarray:
+    """Remove the sky and the bandpass from a total-power image, leaving RFI.
+
+    Each integration is divided by its median over frequency. Then, in each
+    channel, a straight line against the fraction of power from the sky is
+    fitted and subtracted. This removes whatever scales with the power entering
+    the feed, such as a source crossing the beam or a standing wave, which a
+    flagger would otherwise take for RFI.
+
+    Args:
+        power (np.ndarray): Power divided by its median spectrum over time,
+            shaped (time, frequency).
+        flags (np.ndarray): True where flagged. Flagged samples are left out of
+            the medians and fits.
+
+    Returns:
+        np.ndarray: The residual about 1, shaped (time, frequency).
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
+        sky = np.nanmedian(np.where(flags, np.nan, power), axis=1, keepdims=True)
+        # An integration flagged in every channel still needs a scale
+        sky = np.where(
+            np.isfinite(sky), sky, np.nanmedian(power, axis=1, keepdims=True)
+        )
+        ratio = power / sky
+        sky_fraction = np.broadcast_to(1 - 1 / sky, power.shape)
+        fit = np.where(flags, np.nan, ratio)
+        for _ in range(3):
+            valid = np.isfinite(fit)
+            n = valid.sum(axis=0)
+            x = np.where(valid, sky_fraction, 0.0)
+            y = np.where(valid, fit, 0.0)
+            sum_x, sum_y = x.sum(axis=0), y.sum(axis=0)
+            det = n * (x * x).sum(axis=0) - sum_x**2
+            # Channels the sky barely changes keep a flat fit
+            ok = (n > 10) & (det > 1e-10 * np.maximum(n, 1) ** 2)
+            slope = np.where(
+                ok, (n * (x * y).sum(axis=0) - sum_x * sum_y) / np.where(ok, det, 1), 0
+            )
+            offset = np.where(n > 0, (sum_y - slope * sum_x) / np.maximum(n, 1), 1)
+            residual = fit - (offset + slope * sky_fraction)
+            sigma = mad_std(residual, axis=0, ignore_nan=True)
+            fit = np.where(np.abs(residual) > 5 * sigma, np.nan, fit)
+    return np.asarray(ratio - (offset + slope * sky_fraction) + 1)
+
+
+def flag_aoflagger(ds: xr.Dataset, strategy: str | Path | None = None) -> xr.Dataset:
+    """Flag RFI with AOFlagger after removing the sky and the bandpass.
+
+    The direct polarisations are each divided by their median spectrum over
+    time and averaged. The sky is removed with :func:`remove_sky_power` and
+    AOFlagger flags what is left. This runs twice, so the second sky fit
+    leaves out the RFI found in the first. RFI that is steady through the scan
+    looks like the bandpass and is left to :func:`flag_persistent_rfi`. Flag
+    at native resolution, before averaging: the bundled strategy needs many
+    channels to model the background.
+
+    Needs AOFlagger (``pip install sdhdf[aoflagger]``, Linux x86_64 only).
+
+    Args:
+        ds (xr.Dataset): Band dataset.
+        strategy (str | Path, optional): AOFlagger Lua strategy file. Defaults
+            to the bundled strategy, tested on Parkes UWL PEGASUS scans.
+
+    Returns:
+        xr.Dataset: Dataset with updated flags.
+    """
+    try:
+        import aoflagger  # noqa: PLC0415 optional
+    except ImportError as missing:
+        msg = "Install AOFlagger to flag with it: pip install sdhdf[aoflagger]"
+        raise ImportError(msg) from missing
+    flags = ds["flags"]
+    existing = flags.any([d for d in flags.dims if d not in ("time", "frequency")])
+    existing = (
+        existing | xr.zeros_like(ds["time"] * ds["frequency"], dtype=bool)
+    ).transpose("time", "frequency")
+    start = existing.to_numpy()
+    data = ds["data"].sel(polarisation=direct_polarisations(ds)).where(~flags)
+    images = data.transpose(..., "time", "frequency").to_numpy().astype(float)
+    images = images.reshape(-1, *start.shape)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN channels
+        power = np.nanmean(images / np.nanmedian(images, axis=1, keepdims=True), 0)
+
+    flagger = aoflagger.AOFlagger()
+    n_time, n_chan = start.shape
+    if strategy is None:
+        with resources.as_file(
+            resources.files("sdhdf.data.rfi") / "aoflagger_scan.lua"
+        ) as path:
+            loaded = flagger.load_strategy_file(str(path))
+    else:
+        loaded = flagger.load_strategy_file(str(strategy))
+    image_set = flagger.make_image_set(n_time, n_chan, 1)
+    mask = flagger.make_flag_mask(n_time, n_chan, False)
+    mask.set_buffer(start.T.copy())
+    found = start
+    for _ in range(2):
+        residual = np.nan_to_num(remove_sky_power(power, found), nan=1.0)
+        image_set.set_image_buffer(0, residual.T.copy())
+        result = np.asarray(loaded.run(image_set, mask).get_buffer(), dtype=bool)
+        found = result.T | start
+    new = existing.copy(data=found & ~start)
+    logger.info(f"AOFlagger: flagged {float(new.mean()):.1%} of samples")
+    return _or_flags(ds, new)

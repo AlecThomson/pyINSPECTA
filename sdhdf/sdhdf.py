@@ -300,6 +300,10 @@ class SubBand:
             flagging.flag_sigma_clip, calibrator=False, sigma=sigma, width=width
         )
 
+    def flag_aoflagger(self, strategy: str | Path | None = None) -> SubBand:
+        """Flag RFI with AOFlagger (see :func:`sdhdf.flagging.flag_aoflagger`)."""
+        return self.apply(flagging.flag_aoflagger, calibrator=False, strategy=strategy)
+
     def average(
         self,
         time: int | Quantity | None = None,
@@ -1088,6 +1092,31 @@ class SDHDF:
             description = "Flagged outliers by windowed sigma clipping"
         return flagged.with_history(
             "sdhdf.auto_flag_rfi", description, {"sigma": sigma, "width": str(width)}
+        )
+
+    def flag_aoflagger(
+        self, strategy: str | Path | None = None, flag_persistent: bool = True
+    ) -> SDHDF:
+        """Flag RFI with AOFlagger after removing the sky and the bandpass.
+
+        Flag at native resolution, before averaging. Needs AOFlagger
+        (``pip install sdhdf[aoflagger]``, Linux x86_64 only).
+
+        Args:
+            strategy (str | Path, optional): AOFlagger Lua strategy file.
+                Defaults to the bundled strategy (see
+                :func:`sdhdf.flagging.flag_aoflagger`).
+            flag_persistent (bool, optional): Flag persistent RFI first.
+
+        Returns:
+            SDHDF: Flagged copy.
+        """
+        sdhdf = self.flag_persistent_rfi() if flag_persistent else self
+        flagged = sdhdf.map_subbands(lambda sb: sb.flag_aoflagger(strategy=strategy))
+        return flagged.with_history(
+            "sdhdf.flag_aoflagger",
+            "Flagged RFI with AOFlagger after removing the sky",
+            {"strategy": "bundled" if strategy is None else str(strategy)},
         )
 
     def average(
