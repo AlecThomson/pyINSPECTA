@@ -36,8 +36,8 @@
 [[source]]
 name = "PKS 1934-638"
 aliases = ["1934-638", "J1939-6342"]
-ra = "19:39:25.026"
-dec = "-63:42:45.63"
+ra = "19:39:25.025"
+dec = "-63:42:45.64"
 
 [[source.flux]]
 reference_frequency = "1.0 MHz"
@@ -47,8 +47,8 @@ reference = "Reynolds 1994, ATNF Technical Document AT/39.3/040"
 [[source]]
 name = "J0059+0006"
 aliases = ["0056-001"]
-ra = "0:59:05.429"
-dec = "+0:06:51.74"
+ra = "0:59:05.515"
+dec = "+0:06:51.62"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -63,8 +63,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J0108+0134"
 aliases = ["0106+013"]
-ra = "1:08:38.690"
-dec = "+1:34:59.00"
+ra = "1:08:38.771"
+dec = "+1:35:00.32"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -79,8 +79,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1051-2023"
 aliases = []
-ra = "10:51:32.107"
-dec = "-20:23:48.74"
+ra = "10:51:32.165"
+dec = "-20:23:47.42"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -95,8 +95,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1239-1023"
 aliases = ["1237-101"]
-ra = "12:39:43.171"
-dec = "-10:23:29.85"
+ra = "12:39:43.061"
+dec = "-10:23:28.69"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -110,8 +110,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1424-4913"
 aliases = ["1421-490"]
-ra = "14:24:32.333"
-dec = "-49:13:50.95"
+ra = "14:24:32.240"
+dec = "-49:13:49.75"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -126,8 +126,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1512-0906"
 aliases = ["1510-089"]
-ra = "15:12:50.593"
-dec = "-9:06:00.76"
+ra = "15:12:50.533"
+dec = "-9:05:59.83"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -142,8 +142,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1517-2422"
 aliases = ["1514-241", "AP Lib"]
-ra = "15:17:41.857"
-dec = "-24:22:20.14"
+ra = "15:17:41.813"
+dec = "-24:22:19.48"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -158,8 +158,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1550+0527"
 aliases = ["1548+056"]
-ra = "15:50:35.292"
-dec = "+5:27:09.23"
+ra = "15:50:35.269"
+dec = "+5:27:10.45"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -174,8 +174,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J1923-2104"
 aliases = ["1920-211"]
-ra = "19:23:32.088"
-dec = "-21:04:32.76"
+ra = "19:23:32.190"
+dec = "-21:04:33.33"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -189,8 +189,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "J2131-1207"
 aliases = ["2128-123"]
-ra = "21:31:35.155"
-dec = "-12:07:05.42"
+ra = "21:31:35.262"
+dec = "-12:07:04.80"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"
@@ -205,8 +205,8 @@ reference = "Taylor & Legodi 2024, AJ 167, 273, table 3 (VizieR J/AJ/167/273); M
 [[source]]
 name = "3C138"
 aliases = ["J0521+1638", "0518+165"]
-ra = "5:21:09.972"
-dec = "+16:38:20.76"
+ra = "5:21:09.886"
+dec = "+16:38:22.05"
 
 [[source.polarisation]]
 reference_frequency = "1400.0 MHz"

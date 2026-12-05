@@ -165,3 +165,7 @@ isort.required-imports = ["from __future__ import annotations"]
 "docs/examples/*" = ["T20", "E402", "T201"]
 "docs/examples/*.ipynb" = ["T20", "E402", "T201"]
 "*.ipynb" = ["T20", "E402", "T201"]
+
+[tool.pytest.ini_options]
+markers = ["network: needs internet access, run with pytest -m network"]
+addopts = "-m 'not network'"

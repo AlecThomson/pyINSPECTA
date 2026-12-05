@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+from importlib import resources
+from pathlib import Path
 
 import astropy.units as u
 import numpy as np
@@ -322,3 +325,17 @@ def test_position_resolved_with_sesame(monkeypatch: pytest.MonkeyPatch) -> None:
     sky = SkyModel.from_toml('[[source]]\nname = "Test source"\n')
     assert names == ["Test source"]
     assert sky.source("Test source").position.separation(position).arcsec < 1e-6
+
+
+@pytest.mark.network
+def test_builtin_calibrators_match_sources():
+    script = Path(__file__).parents[1] / "scripts" / "build_calibrators.py"
+    spec = importlib.util.spec_from_file_location("build_calibrators", script)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shipped = (resources.files("sdhdf.data") / "calibrators.toml").read_text(
+        encoding="utf-8"
+    )
+    assert module.build_calibrators("vizier.cfa.harvard.edu") == shipped
