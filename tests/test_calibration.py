@@ -329,6 +329,48 @@ def test_calibrate_warns_when_count_scales_differ(scale, warns, caplog):
     )
 
 
+def test_pointing_errors_of_real_file(parkes):
+    ds = SDHDF.from_file(data_path("sdhdf_v3.0.hdf")).beams[0].subbands[0]
+    errors = calibration.measure_pointing_errors(ds.astronomy_dataset, parkes)
+    assert set(errors) == {"PARALLACTIC_ANGLE", "AZIMUTH_ANGLE", "ELEVATION_ANGLE"}
+    assert float(np.abs(errors.to_dataarray()).max()) < 0.1
+    # An azimuth error is the offset on the sky
+    shifted = ds.astronomy_dataset.assign_coords(
+        AZIMUTH_ANGLE=ds.astronomy_dataset["AZIMUTH_ANGLE"] + 10
+    )
+    on_sky = 10 * np.cos(np.deg2rad(ds.astronomy_dataset["ELEVATION_ANGLE"]))
+    np.testing.assert_allclose(
+        calibration.measure_pointing_errors(shifted, parkes)["AZIMUTH_ANGLE"],
+        on_sky,
+        atol=0.1,
+    )
+
+
+@pytest.mark.parametrize(("shift", "error"), [(0.0, 0.0), (2.0, 2.0), (358.0, 2.0)])
+def test_check_pointing_warns(shift, error, caplog):
+    obs = SDHDF.from_file(data_path("sdhdf_v3.0.hdf"))
+    shifted = obs.map_subbands(
+        lambda sb: replace(
+            sb,
+            astronomy_dataset=sb.astronomy_dataset.assign_coords(
+                PARALLACTIC_ANGLE=sb.astronomy_dataset["PARALLACTIC_ANGLE"] + shift
+            ),
+        )
+    )
+    worst = shifted.check_pointing()
+    assert worst["PARALLACTIC_ANGLE"] == pytest.approx(error, abs=0.1)
+    assert ("PARALLACTIC_ANGLE by up to" in caplog.text) == (error > 0)
+
+
+def test_calibrate_records_pointing_check(caplog):
+    calibrated = _sdhdf(_target()).calibrate({("beam_0", "band_0"): _solution()})
+    # The synthetic scan holds a fixed elevation of 60 deg
+    assert "ELEVATION_ANGLE by up to" in caplog.text
+    assert '"pointing_error_deg": "ELEVATION_ANGLE: ' in " ".join(
+        calibrated.history.iloc[-1].to_numpy().astype(str)
+    )
+
+
 def test_apply_flux_calibration_kelvin():
     solution = _solution()
     jy = calibration.apply_flux_calibration(_target(), solution)["data"]

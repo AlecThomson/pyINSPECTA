@@ -23,7 +23,7 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import xarray as xr
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import TETE, AltAz, Angle, EarthLocation, SkyCoord
 from astropy.time import Time
 from astropy.units import Quantity
 from numpy.typing import NDArray
@@ -71,6 +71,55 @@ def _pointing(ds: xr.Dataset) -> SkyCoord:
         ds["DECLINATION"].to_numpy().astype(str),
         unit=(u.hourangle, u.deg),
     )
+
+
+def measure_pointing_errors(
+    astronomy: xr.Dataset, location: EarthLocation
+) -> xr.Dataset:
+    """Recorded pointing angles minus those computed from time and position.
+
+    The parallactic angle, azimuth and elevation are computed from each
+    integration's time, ``RIGHT_ASCENSION`` and ``DECLINATION``. The azimuth
+    difference is scaled by cos(elevation), giving the offset on the sky,
+    which stays meaningful near the zenith.
+
+    Args:
+        astronomy (xr.Dataset): Dataset with ``RIGHT_ASCENSION`` and
+            ``DECLINATION`` coordinates, and time in MJD.
+        location (EarthLocation): The telescope.
+
+    Returns:
+        xr.Dataset: Difference in deg (time) for each of
+        ``PARALLACTIC_ANGLE``, ``AZIMUTH_ANGLE`` and ``ELEVATION_ANGLE`` that
+        the data record.
+    """
+    times = Time(astronomy["time"].to_numpy(), format="mjd", scale="utc")
+    position = _pointing(astronomy)
+    altaz = position.transform_to(AltAz(obstime=times, location=location))
+    apparent = position.transform_to(TETE(obstime=times, location=location))
+    hour_angle = times.sidereal_time("apparent", longitude=location.lon) - apparent.ra
+    parallactic = np.arctan2(
+        np.sin(hour_angle),
+        np.tan(location.lat) * np.cos(apparent.dec)
+        - np.sin(apparent.dec) * np.cos(hour_angle),
+    )
+    computed = {
+        "PARALLACTIC_ANGLE": parallactic,
+        "AZIMUTH_ANGLE": altaz.az,
+        "ELEVATION_ANGLE": altaz.alt,
+    }
+    errors = {}
+    for name, value in computed.items():
+        if name not in astronomy.coords:
+            continue
+        recorded = astronomy[name].to_numpy().astype(float) * parse_unit(
+            astronomy[name].attrs.get("units"), "deg"
+        )
+        difference = Angle(recorded - value).wrap_at(180 * u.deg)
+        if name == "AZIMUTH_ANGLE":
+            difference = difference * np.cos(altaz.alt)
+        errors[name] = ("time", difference.to_value(u.deg), {"units": "deg"})
+    return xr.Dataset(errors, coords={"time": astronomy["time"].to_numpy()})
 
 
 def find_scanned_source(

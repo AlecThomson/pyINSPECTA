@@ -7,7 +7,7 @@ import astropy.units as u
 import numpy as np
 import pytest
 import xarray as xr
-from astropy.coordinates import EarthLocation, SkyCoord
+from astropy.coordinates import SkyCoord
 from conftest import data_path
 from test_calibration import make_cold_sky, make_scan, synthetic_source
 
@@ -179,11 +179,6 @@ def test_remove_faraday_rotation():
 
 
 @pytest.fixture
-def parkes():
-    return EarthLocation.from_geodetic(148.2635 * u.deg, -32.9984 * u.deg, 415 * u.m)
-
-
-@pytest.fixture
 def fake_spinifex(monkeypatch):
     """spinifex with a constant -2 rad/m2 ionosphere, recording its arguments."""
     calls = {}
@@ -351,7 +346,7 @@ def test_fit_rotation_measure_needs_rm_lite(monkeypatch):
         fit_rotation_measure(stokes, 1400 * u.MHz)
 
 
-def test_angle_offsets(fake_spinifex, monkeypatch, parkes):
+def test_angle_offsets(fake_spinifex):
     # Two sources with known polarisation, measured with a 4 deg angle error
     # and a -2 rad/m2 ionosphere
     frequency = np.linspace(704.0, 4032.0, 800)
@@ -391,7 +386,6 @@ def test_angle_offsets(fake_spinifex, monkeypatch, parkes):
     np.testing.assert_allclose(weak["residual_rotation_measure"], -0.5, atol=1e-6)
 
     # Without ionospheric rotation measures they come from spinifex
-    monkeypatch.setattr(EarthLocation, "of_site", lambda _name: parkes)
     computed = measure_angle_offsets(measurements, sky, output_directory="maps")
     np.testing.assert_allclose(computed["offset"], table["offset"])
     np.testing.assert_allclose(computed["ionospheric_rotation_measure"], -2.0)

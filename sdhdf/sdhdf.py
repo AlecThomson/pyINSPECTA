@@ -695,12 +695,49 @@ class SDHDF:
         finite = [r for r in ratios if np.isfinite(r)]
         return float(np.median(finite)) if finite else float("nan")
 
+    def check_pointing(self, location: EarthLocation | None = None) -> dict[str, float]:
+        """Compare the recorded pointing angles with those from time and position.
+
+        Warns when any differs by more than 0.5 deg
+        (:func:`sdhdf.calibration.measure_pointing_errors`).
+
+        Args:
+            location (EarthLocation, optional): The telescope. Defaults to the
+                site of the file's telescope.
+
+        Returns:
+            dict: Largest absolute difference in deg of each recorded angle.
+        """
+        if location is None:
+            location = EarthLocation.of_site(self.metadata.telescope or "Parkes")
+        worst: dict[str, float] = {}
+        for beam in self.beams:
+            ds = beam.subbands[0].astronomy_dataset
+            if not {"RIGHT_ASCENSION", "DECLINATION"} <= set(ds.coords):
+                continue
+            errors = calibration.measure_pointing_errors(ds, location)
+            for name, error in errors.items():
+                largest = float(np.nanmax(np.abs(error.to_numpy())))
+                worst[str(name)] = max(worst.get(str(name), 0.0), largest)
+        off = [
+            f"{name} by up to {value:.2g} deg"
+            for name, value in worst.items()
+            if value > 0.5
+        ]
+        if off:
+            logger.warning(
+                f"The recorded {', '.join(off)} differ from the values computed "
+                "from time and position. Calibration uses the recorded values."
+            )
+        return worst
+
     def calibrate(
         self,
         solutions: Mapping[tuple[str, str], xr.Dataset],
         unit: str = "Jy",
         duty_cycle: float | None = None,
         diode: bool | None = None,
+        location: EarthLocation | None = None,
     ) -> SDHDF:
         """Flux calibrate every band, recording the solutions in the history.
 
@@ -716,6 +753,9 @@ class SDHDF:
                 Defaults to the file's (:attr:`MetaData.diode_duty_cycle`).
             diode (bool, optional): Override whether the diode was on. None
                 (the default) detects it from the calibrator data.
+            location (EarthLocation, optional): The telescope, to check the
+                recorded pointing (:meth:`check_pointing`). Defaults to the
+                site of the file's telescope.
 
         Returns:
             SDHDF: The calibrated copy.
@@ -727,6 +767,7 @@ class SDHDF:
             (sb.beam_label, sb.label): calibration.select_solution(solutions, sb)
             for sb in self.subbands
         }
+        pointing = self.check_pointing(location)
         if duty_cycle is None:
             duty_cycle = self.metadata.diode_duty_cycle
         count_scale = (
@@ -772,6 +813,10 @@ class SDHDF:
                 "diode": str(diode),
                 "duty_cycle": f"{duty_cycle:.4g}",
                 "count_scale": f"{count_scale:.4g}",
+                "pointing_error_deg": ", ".join(
+                    f"{name}: {value:.2g}" for name, value in pointing.items()
+                )
+                or "not checked",
                 "calibrator": ", ".join(sorted({a["calibrator"] for a in used})),
                 "flux_reference": ", ".join(
                     sorted({a["flux_reference"] for a in used})

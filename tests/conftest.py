@@ -4,7 +4,9 @@ import shutil
 from importlib import resources
 from pathlib import Path
 
+import astropy.units as u
 import pytest
+from astropy.coordinates import EarthLocation
 
 
 def template_dir() -> Path:
@@ -39,6 +41,17 @@ def any_file(request) -> Path:
 def test_file(request) -> Path:
     """Every bundled test file (real observations)."""
     return data_path(request.param)
+
+
+@pytest.fixture
+def parkes():
+    return EarthLocation.from_geodetic(148.2635 * u.deg, -32.9984 * u.deg, 415 * u.m)
+
+
+@pytest.fixture(autouse=True)
+def site_without_download(monkeypatch, parkes):
+    """EarthLocation.of_site downloads astropy's site list; tests stay offline."""
+    monkeypatch.setattr(EarthLocation, "of_site", lambda _name: parkes)
 
 
 @pytest.fixture
