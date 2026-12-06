@@ -42,17 +42,25 @@ def _positions(east, north):
 
 
 def make_scan(
-    direction, true_offset=(0.0, 0.0), across=0.0, gain=100.0, seed=1, elevation=60.0
+    direction,
+    true_offset=(0.0, 0.0),
+    across=0.0,
+    gain=100.0,
+    seed=1,
+    elevation=60.0,
+    frequency=None,
+    fwhm=beam_fwhm_arcmin,
 ):
     """A synthetic arm through the synthetic source with AA and BB gains in counts per Jy."""
     rng = np.random.default_rng(seed)
-    frequency = np.arange(1344.25, 1472, 0.5)
+    if frequency is None:
+        frequency = np.arange(1344.25, 1472, 0.5)
     along = np.linspace(-60, 60, 400)
     direction = np.asarray(direction, dtype=float)
     normal = np.array([-direction[1], direction[0]])
     east, north = (along[:, None] * direction + across * normal).T
     ra, dec = _positions(east, north)
-    fwhm = beam_fwhm_arcmin(frequency)
+    fwhm = fwhm(frequency)
     distance_sq = (east[:, None] - true_offset[0]) ** 2 + (
         north[:, None] - true_offset[1]
     ) ** 2
@@ -136,6 +144,25 @@ def test_fit_leaves_non_finite_channels_unfitted():
     amplitude = fit["amplitude"].sel(polarisation="AA").to_numpy()
     assert np.isnan(amplitude[7])
     assert np.isfinite(np.delete(amplitude, 7)).all()
+
+
+def test_beam_width_is_one_curve_across_bands():
+    def fwhm(frequency_mhz):
+        return (19000 + 2 * (frequency_mhz - 1000)) / frequency_mhz
+
+    position = synthetic_source().position
+    bands = [
+        make_scan(
+            (1.0, 0.0), seed=k, frequency=np.arange(start, start + 128, 0.5), fwhm=fwhm
+        )
+        for k, start in enumerate((1088.25, 1216.25, 1344.25))
+    ]
+    beam = calibration.fit_beam_shape(bands, position)
+    assert beam.sizes["frequency"] == 48
+    for band in bands:
+        fit = calibration.fit_cross_scan(band, position, beam=beam)
+        # One width per band would be up to 0.7% off at the band edges
+        np.testing.assert_allclose(fit["fwhm"], fwhm(fit["frequency"]), rtol=2e-3)
 
 
 def test_fit_ignores_flagged_rfi():
@@ -1012,23 +1039,20 @@ def test_scan_arms_are_matched_by_frequency():
     first = _sdhdf(make_scan((1.0, 0.0)))
     second = make_scan((0.0, 1.0), seed=2)
     other = second.assign_coords(frequency=second["frequency"] + 1000)
-    relabelled = SDHDF(
-        first.metadata,
-        [
-            Beam(
-                "beam_0",
-                [
-                    SubBand("band_0", "beam_0", other),
-                    SubBand("band_1", "beam_0", second),
-                ],
-            )
-        ],
-    )
+
+    def two_bands(band_0, band_1):
+        bands = [
+            SubBand("band_0", "beam_0", band_0),
+            SubBand("band_1", "beam_0", band_1),
+        ]
+        return SDHDF(first.metadata, [Beam("beam_0", bands)])
+
+    relabelled = two_bands(other, second)
     solutions = calibration.solve_flux_scales(
         first, relabelled, synthetic_source(), cold_sky=None
     )
     expected = calibration.solve_flux_scales(
-        first, _sdhdf(second), synthetic_source(), cold_sky=None
+        first, two_bands(second, other), synthetic_source(), cold_sky=None
     )
     xr.testing.assert_identical(
         solutions[("beam_0", "band_0")], expected[("beam_0", "band_0")]

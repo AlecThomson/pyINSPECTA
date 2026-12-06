@@ -270,3 +270,28 @@ def test_flag_aoflagger_flags_diode_data(monkeypatch):
     # 10 s diode integrations: the first holds the first astronomy integration
     np.testing.assert_array_equal(after["flags"].any("frequency"), [True, False])
     assert bool(after["flags"].isel(time=0).all())
+
+
+def _diode(n_time=20, n_chan=64, seed=1):
+    rng = np.random.default_rng(seed)
+    shape = (n_time, 4, n_chan, 1)
+    off = 100 + 0.1 * rng.standard_normal(shape)
+    on = 110 + 0.1 * rng.standard_normal(shape)
+    ds = _grid(n_time, n_chan, 5, 1)
+    dims = ("time", "polarisation", "frequency", "bin")
+    return ds.assign(on=(dims, on), off=(dims, off)).assign_coords(
+        polarisation=["AA", "BB", "CR", "CI"], bin=[0]
+    )
+
+
+def test_flag_noisy_diode_channels():
+    ds = _diode()
+    rng = np.random.default_rng(2)
+    ds["on"][:, 1, 10, 0] += 5 * rng.standard_normal(20)  # steady RFI in BB
+    ds["on"][:, 2, 20, 0] += 5 * rng.standard_normal(20)  # cross products are ignored
+    ds["on"][3, 0, 30, 0] += 1000  # already flagged
+    ds["flags"][3, 30] = True
+    flags = flagging.flag_noisy_diode_channels(ds)["flags"]
+    assert flags.dims == ("time", "frequency")
+    assert flags[:, 10].all()
+    assert int(flags.sum()) == 20 + 1

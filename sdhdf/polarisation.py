@@ -253,9 +253,9 @@ def measure_source_stokes(
 ) -> xr.Dataset:
     """IAU Stokes spectrum of a source from the two arms of a cross scan.
 
-    Each arm is flux calibrated, the beam is fitted to AA, BB, CR and CI, and
-    the peak is converted to Stokes parameters at the mean parallactic angle
-    of the two arms.
+    Each arm is flux calibrated and its beam width fitted across all bands.
+    The beam is fitted to AA, BB, CR and CI, and the peak is converted to
+    Stokes parameters at the mean parallactic angle of the two arms.
 
     Args:
         first (SDHDF): One arm.
@@ -280,21 +280,31 @@ def measure_source_stokes(
     if source is None:
         source = calibration.find_scanned_source(first, sky)
     duty_cycle = first.metadata.diode_duty_cycle
-    bands = []
+    calibrated = []
     for band in first.beams[0].subbands:
         solution = calibration.select_solution(solutions, band)
         arms = [band, second.find_band_covering(band)]
-        calibrated = [
-            arm.calibrate(
-                solution,
-                duty_cycle=duty_cycle,
-                diode=diode,
-            )
-            for arm in arms
-        ]
+        calibrated.append(
+            [
+                arm.calibrate(solution, duty_cycle=duty_cycle, diode=diode)
+                for arm in arms
+            ]
+        )
+    # One beam width curve across all bands of each arm
+    beams = [
+        calibration.fit_beam_shape(
+            [arms[i].astronomy_dataset for arms in calibrated], source.position
+        )
+        for i in (0, 1)
+    ]
+    bands = []
+    for band, arms in zip(first.beams[0].subbands, calibrated, strict=True):
+        solution = calibration.select_solution(solutions, band)
         fits = [
-            calibration.fit_cross_scan(arm.astronomy_dataset, source.position)
-            for arm in calibrated
+            calibration.fit_cross_scan(
+                arm.astronomy_dataset, source.position, beam=beam
+            )
+            for arm, beam in zip(arms, beams, strict=True)
         ]
         peak = calibration.measure_cross_scan_peak(*fits)
         counts = calibration.select_diode_counts(
@@ -303,7 +313,7 @@ def measure_source_stokes(
         phase = measure_xy_phase(
             solution["counts"] if counts is None else counts, peak["frequency"]
         )
-        datasets = [arm.astronomy_dataset for arm in calibrated]
+        datasets = [arm.astronomy_dataset for arm in arms]
         arm_angles = u.Quantity(
             [
                 mean_angle(angle_in_degrees(ds["PARALLACTIC_ANGLE"]).to_numpy() * u.deg)

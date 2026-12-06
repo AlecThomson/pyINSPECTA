@@ -304,13 +304,16 @@ class SubBand:
         """Flag RFI with AOFlagger (see :func:`sdhdf.flagging.flag_aoflagger`).
 
         The noise diode data are too coarse for AOFlagger. Each of their
-        samples that overlaps a newly flagged sample is flagged too.
+        samples that overlaps a newly flagged sample is flagged too, and so
+        are channels with steady RFI
+        (:func:`sdhdf.flagging.flag_noisy_diode_channels`).
         """
         astronomy = flagging.flag_aoflagger(self.astronomy_dataset, strategy=strategy)
         calibrator = self.calibrator_dataset
         if calibrator is not None:
             new = astronomy["flags"] & ~self.astronomy_dataset["flags"]
             calibrator = flagging.transfer_flags(new, calibrator)
+            calibrator = flagging.flag_noisy_diode_channels(calibrator)
         return replace(self, astronomy_dataset=astronomy, calibrator_dataset=calibrator)
 
     def average(
@@ -1109,7 +1112,8 @@ class SDHDF:
         """Flag RFI with AOFlagger after removing the sky and the bandpass.
 
         Flag at native resolution, before averaging. The noise diode data are
-        flagged where they overlap the new flags. Needs AOFlagger
+        flagged where they overlap the new flags and in channels with steady
+        RFI. Needs AOFlagger
         (``pip install sdhdf[aoflagger]``, Linux x86_64 only).
 
         Args:

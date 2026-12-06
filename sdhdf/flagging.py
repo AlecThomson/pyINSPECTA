@@ -377,3 +377,29 @@ def transfer_flags(flags: xr.DataArray, ds: xr.Dataset) -> xr.Dataset:
     hit = new.transpose("time", "frequency").to_numpy().copy()
     hit[rows[time_index[inside]], columns[frequency_index[inside]]] = True
     return _or_flags(ds, new.copy(data=hit))
+
+
+def flag_noisy_diode_channels(
+    calibrator: xr.Dataset, threshold: float = 5
+) -> xr.Dataset:
+    """Flag noise diode channels whose signal varies far more than the rest of the band.
+
+    Steady RFI changes too slowly for AOFlagger to find, but it changes the
+    diode signal (on - off) from one diode integration to the next. In clean
+    channels the scatter of on - off over time, as a fraction of the off power,
+    is the radiometer noise, about the same across the band.
+
+    Args:
+        calibrator (xr.Dataset): Calibrator dataset with ``on`` and ``off``.
+        threshold (float, optional): Flag channels whose scatter in AA or BB is
+            more than this many times the band's median. Defaults to 5.
+
+    Returns:
+        xr.Dataset: Copy with those channels flagged at all times.
+    """
+    on = calibrator["on"].isel(bin=0).sel(polarisation=["AA", "BB"])
+    off = calibrator["off"].isel(bin=0).sel(polarisation=["AA", "BB"])
+    good = ~calibrator["flags"]
+    scatter = (on - off).where(good).std("time") / off.where(good).median("time")
+    noisy = (scatter > threshold * scatter.median("frequency")).any("polarisation")
+    return _or_flags(calibrator, noisy.broadcast_like(calibrator["flags"]))

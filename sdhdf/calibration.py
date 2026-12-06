@@ -34,6 +34,7 @@ from astropy.coordinates import (
 from astropy.time import Time
 from astropy.units import Quantity
 from numpy.typing import NDArray
+from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit
 
 from sdhdf import averaging
@@ -186,29 +187,8 @@ def _unflagged_weights(ds: xr.Dataset, dims: tuple[str, ...]) -> NDArray[np.floa
     )
 
 
-def fit_cross_scan(
-    ds: xr.Dataset, position: SkyCoord, n_shape_bins: int = 16
-) -> xr.Dataset:
-    """Fit a Gaussian beam plus a linear baseline to one arm of a cross scan.
-
-    The beam centre and width are fitted to the total power (AA + BB) in
-    ``n_shape_bins`` frequency bins and interpolated across the band. The
-    amplitude and baseline of each channel and polarisation are then a
-    weighted linear least-squares fit.
-
-    Args:
-        ds (xr.Dataset): Astronomy dataset of the scan.
-        position (SkyCoord): Calibrator position.
-        n_shape_bins (int, optional): Number of frequency bins for the beam
-            shape fit. Defaults to 16.
-
-    Returns:
-        xr.Dataset: ``amplitude``, ``amplitude_error`` and the off-source
-        ``baseline`` at the source (polarisation, frequency) in the data's
-        units, ``centre`` and ``fwhm`` (frequency) in arcmin. The scan
-        geometry is kept in the attributes.
-    """
-    along, across, direction = compute_scan_offsets(ds, position)
+def _unflagged_data(ds: xr.Dataset) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Data (polarisation, frequency, time), zero where flagged, and their weights."""
     data = np.asarray(
         ds["data"]
         .isel(bin=0)
@@ -219,43 +199,130 @@ def fit_cross_scan(
     # Data that are not finite, e.g. where a flux scale is missing, count as flagged
     weights = _unflagged_weights(ds, ("frequency", "time"))
     weights = np.where(np.isfinite(data).all(axis=0), weights, 0)
-    data = np.where(weights > 0, data, 0)
-    polarisations = list(ds["polarisation"].to_numpy())
-    total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
+    return np.where(weights > 0, data, 0), weights
 
-    frequency = np.asarray(ds["frequency"].to_numpy(), dtype=np.float64)
-    # The median over channels keeps narrowband RFI out of the beam shape
-    total = np.where(weights > 0, total, np.nan)
-    half_length = np.ptp(along) / 2
-    bin_centre, bin_fwhm_frequency = [], []
-    for channels in np.array_split(np.arange(frequency.size), n_shape_bins):
-        with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            profile = np.nanmedian(total[channels], axis=0)
-        use = np.isfinite(profile)
-        if use.sum() < 10:
-            continue
-        x, profile = along[use], profile[use]
-        baseline = np.median(profile)
-        p0 = [profile.max() - baseline, 0.0, half_length / 4, baseline, 0.0]
-        bounds = (
-            [0, -half_length / 2, 0, -np.inf, -np.inf],
-            [np.inf, half_length / 2, half_length, np.inf, np.inf],
+
+def fit_beam_shape(
+    bands: xr.Dataset | Sequence[xr.Dataset],
+    position: SkyCoord,
+    n_shape_bins: int = 16,
+) -> xr.Dataset:
+    """Fit the beam centre and width to one arm of a cross scan in frequency bins.
+
+    A Gaussian plus a linear baseline is fitted to the total power (AA + BB)
+    in ``n_shape_bins`` frequency bins of each band. Fitting all bands of an
+    arm together lets :func:`fit_cross_scan` use one beam width curve across
+    them.
+
+    Args:
+        bands (xr.Dataset | Sequence[xr.Dataset]): Astronomy dataset of one
+            band of the arm, or of several.
+        position (SkyCoord): Calibrator position.
+        n_shape_bins (int, optional): Number of frequency bins per band.
+            Defaults to 16.
+
+    Returns:
+        xr.Dataset: ``centre`` and ``fwhm`` (arcmin) of each bin that could
+        be fitted, at its mean ``frequency`` (MHz).
+
+    Raises:
+        RuntimeError: If no bin could be fitted.
+    """
+    bin_frequency, bin_centre, bin_fwhm = [], [], []
+    for ds in [bands] if isinstance(bands, xr.Dataset) else bands:
+        along, _, _ = compute_scan_offsets(ds, position)
+        data, weights = _unflagged_data(ds)
+        polarisations = list(ds["polarisation"].to_numpy())
+        total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
+        total = np.where(weights > 0, total, np.nan)
+        frequency_mhz = (ds["frequency"].to_numpy() * _frequency_unit(ds)).to_value(
+            u.MHz
         )
-        try:
-            popt, _ = curve_fit(
-                _gaussian_with_baseline, x, profile, p0=p0, bounds=bounds
+        half_length = np.ptp(along) / 2
+        for channels in np.array_split(np.arange(frequency_mhz.size), n_shape_bins):
+            # The median over channels keeps narrowband RFI out of the beam shape
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                profile = np.nanmedian(total[channels], axis=0)
+            use = np.isfinite(profile)
+            if use.sum() < 10:
+                continue
+            x, profile = along[use], profile[use]
+            baseline = np.median(profile)
+            p0 = [profile.max() - baseline, 0.0, half_length / 4, baseline, 0.0]
+            bounds = (
+                [0, -half_length / 2, 0, -np.inf, -np.inf],
+                [np.inf, half_length / 2, half_length, np.inf, np.inf],
             )
-        except (RuntimeError, ValueError):
-            continue
-        bin_centre.append(popt[1])
-        bin_fwhm_frequency.append(popt[2] * frequency[channels].mean())
+            try:
+                popt, _ = curve_fit(
+                    _gaussian_with_baseline, x, profile, p0=p0, bounds=bounds
+                )
+            except (RuntimeError, ValueError):
+                continue
+            bin_frequency.append(frequency_mhz[channels].mean())
+            bin_centre.append(popt[1])
+            bin_fwhm.append(popt[2])
     if not bin_centre:
         msg = "Could not fit the beam in any frequency bin"
         raise RuntimeError(msg)
-    # The beam scales as 1 / frequency
-    centre = np.full(frequency.size, np.median(bin_centre))
-    fwhm = np.median(bin_fwhm_frequency) / frequency
+    order = np.argsort(bin_frequency)
+    return xr.Dataset(
+        {
+            "centre": ("frequency", np.array(bin_centre)[order], {"units": "arcmin"}),
+            "fwhm": ("frequency", np.array(bin_fwhm)[order], {"units": "arcmin"}),
+        },
+        coords={
+            "frequency": (
+                "frequency",
+                np.array(bin_frequency)[order],
+                {"units": "MHz"},
+            )
+        },
+    )
+
+
+def fit_cross_scan(
+    ds: xr.Dataset,
+    position: SkyCoord,
+    n_shape_bins: int = 16,
+    beam: xr.Dataset | None = None,
+) -> xr.Dataset:
+    """Fit a Gaussian beam plus a linear baseline to one arm of a cross scan.
+
+    The beam centre is the median of the :func:`fit_beam_shape` bins. The
+    beam scales roughly as 1 / frequency, so FWHM x frequency is smoothed
+    with a running median across the bins and interpolated to each channel.
+    The amplitude and baseline of each channel and polarisation are then a
+    weighted linear least-squares fit.
+
+    Args:
+        ds (xr.Dataset): Astronomy dataset of the scan.
+        position (SkyCoord): Calibrator position.
+        n_shape_bins (int, optional): See :func:`fit_beam_shape`. Defaults
+            to 16.
+        beam (xr.Dataset, optional): :func:`fit_beam_shape` result to use,
+            e.g. of all bands of the arm. Defaults to fitting this band.
+
+    Returns:
+        xr.Dataset: ``amplitude``, ``amplitude_error`` and the off-source
+        ``baseline`` at the source (polarisation, frequency) in the data's
+        units, ``centre`` and ``fwhm`` (frequency) in arcmin. The scan
+        geometry is kept in the attributes.
+    """
+    along, across, direction = compute_scan_offsets(ds, position)
+    data, weights = _unflagged_data(ds)
+    if beam is None:
+        beam = fit_beam_shape(ds, position, n_shape_bins)
+    frequency = np.asarray(ds["frequency"].to_numpy(), dtype=np.float64)
+    frequency_mhz = (frequency * _frequency_unit(ds)).to_value(u.MHz)
+    bin_frequency_mhz = beam["frequency"].to_numpy()
+    # 9 bins: a few bins with a poor fit, e.g. from RFI, do not move the curve
+    fwhm_frequency = median_filter(
+        beam["fwhm"].to_numpy() * bin_frequency_mhz, size=9, mode="nearest"
+    )
+    fwhm = np.interp(frequency_mhz, bin_frequency_mhz, fwhm_frequency) / frequency_mhz
+    centre = np.full(frequency.size, float(beam["centre"].median()))
 
     # (frequency, time, 3) design matrix: beam, offset, slope
     design = np.stack(
@@ -667,6 +734,7 @@ def solve_flux_scale(
     *,
     mjd: float | None = None,
     n_shape_bins: int = 16,
+    beams: Sequence[xr.Dataset] | None = None,
     gain_elevation: bool | str | Path = True,
 ) -> xr.Dataset:
     """Flux scale (Jy per count) from a cross scan of a flux calibrator.
@@ -682,6 +750,9 @@ def solve_flux_scale(
         mjd (float, optional): Epoch for the flux model. Defaults to the
             time of the scans.
         n_shape_bins (int, optional): See :func:`fit_cross_scan`.
+        beams (Sequence[xr.Dataset], optional): :func:`fit_beam_shape`
+            result for each arm, e.g. of all their bands. Defaults to
+            fitting these bands.
         gain_elevation (bool | str | Path, optional): Correct for the dish
             gain at the calibrator's elevation, so the scale is for peak
             gain. True uses the built-in curves, a path a curve file of the
@@ -695,8 +766,8 @@ def solve_flux_scale(
     """
     scans = (first_scan, second_scan)
     arms = [
-        fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins)
-        for scan in scans
+        fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins, beam=beam)
+        for scan, beam in zip(scans, beams or (None, None), strict=True)
     ]
     peak = measure_cross_scan_peak(*arms)
     autos = ["AA", "BB"]
@@ -841,6 +912,9 @@ def solve_flux_scales(
 ) -> dict[tuple[str, str], xr.Dataset]:
     """:func:`solve_flux_scale` for every band of a cross scan.
 
+    The beam width of each arm is fitted across all bands of its beam
+    (:func:`fit_beam_shape`).
+
     Args:
         first_scan (SDHDF): One arm.
         second_scan (SDHDF): The other arm.
@@ -857,12 +931,28 @@ def solve_flux_scales(
     """
     if source is None:
         source = find_scanned_source(first_scan, sky)
+    n_shape_bins = kwargs.pop("n_shape_bins", 16)
+    beams = {
+        beam.label: [
+            fit_beam_shape(
+                [sb.astronomy_dataset for sb in scan[beam.label].subbands],
+                source.position,
+                n_shape_bins,
+            )
+            for scan in (first_scan, second_scan)
+        ]
+        for beam in first_scan.beams
+    }
     solutions = {}
     for first in first_scan.subbands:
         key = (first.beam_label, first.label)
         second = second_scan.find_band_covering(first)
         solution = solve_flux_scale(
-            first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
+            first.astronomy_dataset,
+            second.astronomy_dataset,
+            source,
+            beams=beams[first.beam_label],
+            **kwargs,
         )
         if cold_sky is not None:
             calibrator = cold_sky.find_band_covering(first).calibrator_dataset
