@@ -1,4 +1,4 @@
--- AOFlagger strategy for single-dish scans, used by sdhdf.flagging.flag_aoflagger.
+-- AOFlagger strategy for Murriyang (Parkes) UWL scans, used by sdhdf.flagging.flag_aoflagger.
 -- The input has had the sky and bandpass removed, so what stands out is RFI.
 -- The background is smoothed along frequency only: in a fast scan a source
 -- crosses the beam in a few integrations and would be flagged as a time burst.

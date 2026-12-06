@@ -317,7 +317,7 @@ def flag_aoflagger(ds: xr.Dataset, strategy: str | Path | None = None) -> xr.Dat
     n_time, n_chan = start.shape
     if strategy is None:
         with resources.as_file(
-            resources.files("sdhdf.data.rfi") / "aoflagger_scan.lua"
+            resources.files("sdhdf.data.rfi") / "murriyang_uwl_strategy.lua"
         ) as path:
             loaded = flagger.load_strategy_file(str(path))
     else:
