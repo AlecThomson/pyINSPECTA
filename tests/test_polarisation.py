@@ -78,6 +78,24 @@ def _diode(phase):
     )
 
 
+def test_xy_phase_fills_flagged_diode_channels():
+    frequency = np.arange(704.5, 832, 1.0)
+    expected = 0.3 + 2 * np.pi * 0.021 * frequency  # a 21 ns XY delay
+    ones = np.ones_like(frequency)
+    counts = np.stack([ones, ones, np.cos(expected), np.sin(expected)])
+    counts[2:, 40:60] = np.nan  # 20 MHz of flagged diode channels
+    diode = xr.DataArray(
+        counts,
+        dims=("polarisation", "frequency"),
+        coords={
+            "polarisation": ["AA", "BB", "CR", "CI"],
+            "frequency": ("frequency", frequency, {"units": "MHz"}),
+        },
+    )
+    phase = measure_xy_phase(diode, diode["frequency"]).to_numpy()
+    np.testing.assert_allclose(np.angle(np.exp(1j * (phase - expected))), 0, atol=1e-9)
+
+
 def test_xy_phase_warns_above_3_ghz(caplog):
     frequency = xr.DataArray([2900.0, 3100.0], dims="frequency", attrs={"units": "MHz"})
     measure_xy_phase(_diode(0.0), frequency.isel(frequency=[0]))
