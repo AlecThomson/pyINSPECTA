@@ -129,6 +129,15 @@ def test_fit_cross_scan():
     assert fit["centre"].to_numpy() == pytest.approx(0, abs=0.05)
 
 
+def test_fit_leaves_non_finite_channels_unfitted():
+    scan = make_scan((1.0, 0.0))
+    scan["data"][:, :, 7] = np.nan  # e.g. a channel with no flux scale
+    fit = calibration.fit_cross_scan(scan, synthetic_source().position)
+    amplitude = fit["amplitude"].sel(polarisation="AA").to_numpy()
+    assert np.isnan(amplitude[7])
+    assert np.isfinite(np.delete(amplitude, 7)).all()
+
+
 def test_fit_ignores_flagged_rfi():
     scan = make_scan((1.0, 0.0))
     scan["data"][100:110, :, 20:40] += 1e5

@@ -216,8 +216,10 @@ def fit_cross_scan(
         .to_numpy(),
         dtype=np.float64,
     )
+    # Data that are not finite, e.g. where a flux scale is missing, count as flagged
     weights = _unflagged_weights(ds, ("frequency", "time"))
-    data = np.where(weights > 0, np.nan_to_num(data), 0)
+    weights = np.where(np.isfinite(data).all(axis=0), weights, 0)
+    data = np.where(weights > 0, data, 0)
     polarisations = list(ds["polarisation"].to_numpy())
     total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
 
