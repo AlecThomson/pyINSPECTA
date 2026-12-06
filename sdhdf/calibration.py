@@ -34,7 +34,6 @@ from astropy.coordinates import (
 from astropy.time import Time
 from astropy.units import Quantity
 from numpy.typing import NDArray
-from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit
 
 from sdhdf import averaging
@@ -292,7 +291,8 @@ def fit_cross_scan(
 
     The beam centre is the median of the :func:`fit_beam_shape` bins. The
     beam scales roughly as 1 / frequency, so FWHM x frequency is smoothed
-    with a running median across the bins and interpolated to each channel.
+    with a running median across the bins, leaving out bins far from the
+    rest, and interpolated to each channel.
     The amplitude and baseline of each channel and polarisation are then a
     weighted linear least-squares fit.
 
@@ -317,10 +317,19 @@ def fit_cross_scan(
     frequency = np.asarray(ds["frequency"].to_numpy(), dtype=np.float64)
     frequency_mhz = (frequency * _frequency_unit(ds)).to_value(u.MHz)
     bin_frequency_mhz = beam["frequency"].to_numpy()
-    # 9 bins: a few bins with a poor fit, e.g. from RFI, do not move the curve
-    fwhm_frequency = median_filter(
-        beam["fwhm"].to_numpy() * bin_frequency_mhz, size=9, mode="nearest"
+    bin_fwhm_frequency = beam["fwhm"].to_numpy() * bin_frequency_mhz
+    # Bins far from the rest are failed fits, e.g. from RFI. The running median
+    # over 9 bins keeps a few poor fits from moving the curve.
+    deviation = np.abs(bin_fwhm_frequency - np.median(bin_fwhm_frequency))
+    good = deviation <= 5 * np.median(deviation)
+    bin_frequency_mhz, bin_fwhm_frequency = (
+        bin_frequency_mhz[good],
+        bin_fwhm_frequency[good],
     )
+    fwhm_frequency = [
+        np.median(bin_fwhm_frequency[max(k - 4, 0) : k + 5])
+        for k in range(bin_fwhm_frequency.size)
+    ]
     fwhm = np.interp(frequency_mhz, bin_frequency_mhz, fwhm_frequency) / frequency_mhz
     centre = np.full(frequency.size, float(beam["centre"].median()))
 

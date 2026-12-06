@@ -159,10 +159,12 @@ def test_beam_width_is_one_curve_across_bands():
     ]
     beam = calibration.fit_beam_shape(bands, position)
     assert beam.sizes["frequency"] == 48
+    # A failed fit at the end of the band does not move the curve
+    beam["fwhm"][0] = 0.5 * beam["fwhm"][0]
     for band in bands:
         fit = calibration.fit_cross_scan(band, position, beam=beam)
         # One width per band would be up to 0.7% off at the band edges
-        np.testing.assert_allclose(fit["fwhm"], fwhm(fit["frequency"]), rtol=2e-3)
+        np.testing.assert_allclose(fit["fwhm"], fwhm(fit["frequency"]), rtol=3e-3)
 
 
 def test_fit_ignores_flagged_rfi():

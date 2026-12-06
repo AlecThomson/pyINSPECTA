@@ -291,7 +291,10 @@ def test_flag_noisy_diode_channels():
     ds["on"][:, 2, 20, 0] += 5 * rng.standard_normal(20)  # cross products are ignored
     ds["on"][3, 0, 30, 0] += 1000  # already flagged
     ds["flags"][3, 30] = True
+    ds["on"][0, 0, 40, 0] += 1000  # the one sample left in a mostly flagged channel
+    ds["flags"][1:, 40] = True
     flags = flagging.flag_noisy_diode_channels(ds)["flags"]
     assert flags.dims == ("time", "frequency")
     assert flags[:, 10].all()
-    assert int(flags.sum()) == 20 + 1
+    assert flags[:, 40].all()
+    assert int(flags.sum()) == 20 + 1 + 20

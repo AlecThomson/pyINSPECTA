@@ -387,7 +387,9 @@ def flag_noisy_diode_channels(
     Steady RFI changes too slowly for AOFlagger to find, but it changes the
     diode signal (on - off) from one diode integration to the next. In clean
     channels the scatter of on - off over time, as a fraction of the off power,
-    is the radiometer noise, about the same across the band.
+    is the radiometer noise, about the same across the band. Channels with more
+    than half their samples flagged are flagged too, as their scatter is poorly
+    measured.
 
     Args:
         calibrator (xr.Dataset): Calibrator dataset with ``on`` and ``off``.
@@ -402,4 +404,5 @@ def flag_noisy_diode_channels(
     good = ~calibrator["flags"]
     scatter = (on - off).where(good).std("time") / off.where(good).median("time")
     noisy = (scatter > threshold * scatter.median("frequency")).any("polarisation")
+    noisy = noisy | (good.mean("time") < 0.5)
     return _or_flags(calibrator, noisy.broadcast_like(calibrator["flags"]))
