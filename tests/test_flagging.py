@@ -152,16 +152,22 @@ def test_sdhdf_auto_flag_records_history():
     ]
 
 
-def _scan(n_time=200, n_chan=256, seed=0):
-    """A fast scan over a bright source, which crosses the beam in about 8 integrations."""
+def _scan(n_time=200, n_chan=256, seed=0, width=3.4):
+    """A scan over a source as bright as the system, crossing the beam in the middle.
+
+    A ``width`` of 3.4 integrations is a fast PEGASUS science scan, 25 a
+    calibrator cross scan. The beam narrows with frequency.
+    """
     rng = np.random.default_rng(seed)
     time = 60000 + np.arange(n_time) * 0.26 / 86400
     frequency = np.linspace(1000, 1128, n_chan)
     bandpass = 1 + 0.5 * np.sin(frequency / 7)
-    source = np.exp(-0.5 * ((np.arange(n_time) - 100) / 3.4) ** 2)
+    sigma = width * frequency.mean() / frequency
+    offset = np.arange(n_time)[:, None] - n_time / 2
+    source = np.exp(-0.5 * (offset / sigma) ** 2)
     ripple = 1 + 0.05 * np.sin(2 * np.pi * frequency / 5.7)
-    power = bandpass * (1 + source[:, None] * (frequency / 1000) ** -0.7 * ripple)
-    power = power * (1 + 0.01 * rng.standard_normal(power.shape))
+    power = bandpass * (1 + source * (frequency / 1000) ** -0.7 * ripple)
+    power = power * (1 + 0.002 * rng.standard_normal(power.shape))
     power[::3, 50] *= 1.2
     power[40:46, 120:124] *= 1.5
     data = np.stack([100 * power, 80 * power], axis=1)[..., None]
@@ -189,14 +195,15 @@ def test_remove_sky_power_keeps_rfi_only():
     assert residual.shape == aa.shape
     clean = np.ones(aa.shape[1], dtype=bool)
     clean[[50, 120, 121, 122, 123, 200]] = False
-    # The source and the ripple are gone; the noise is 1%
-    assert np.std(residual[95:106, clean]) < 0.015
+    # The source, its changing width and the ripple are gone; the noise is 0.2%
+    assert np.std(residual[95:106, clean]) < 0.003
     assert np.median(residual[40:46, 120:124]) > 1.3
 
 
-def test_flag_aoflagger_flags_rfi_and_keeps_source():
+@pytest.mark.parametrize(("n_time", "width"), [(200, 3.4), (400, 25)])
+def test_flag_aoflagger_flags_rfi_and_keeps_source(n_time, width):
     pytest.importorskip("aoflagger")
-    ds = _scan()
+    ds = _scan(n_time=n_time, width=width)
     out = flagging.flag_aoflagger(ds)
     flags = out["flags"].to_numpy()
     assert out["flags"].dims == ("time", "frequency")
@@ -206,7 +213,8 @@ def test_flag_aoflagger_flags_rfi_and_keeps_source():
     assert not ds["flags"].to_numpy()[:, 50].any()
     clean = np.ones(flags.shape[1], dtype=bool)
     clean[45:56] = clean[115:129] = clean[195:206] = False
-    assert flags[95:106, clean].mean() < 0.01
+    source = slice(n_time // 2 - int(1.5 * width), n_time // 2 + int(1.5 * width) + 1)
+    assert flags[source, clean].mean() < 0.01
 
 
 def test_flag_aoflagger_records_history():

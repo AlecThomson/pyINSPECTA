@@ -223,48 +223,54 @@ def flag_sigma_clip(
 def remove_sky_power(power: np.ndarray, flags: np.ndarray) -> np.ndarray:
     """Remove the sky and the bandpass from a total-power image, leaving RFI.
 
-    Each integration is divided by its median over frequency. Then, in each
-    channel, a straight line against the fraction of power from the sky is
-    fitted and subtracted. This removes whatever scales with the power entering
-    the feed, such as a source crossing the beam or a standing wave, which a
-    flagger would otherwise take for RFI.
+    Each integration is divided by its median over frequency. Then each channel
+    is fitted with a constant plus the fraction of power from the sky in the
+    lower and in the upper half of the band, and the fit is subtracted. This
+    removes whatever scales with the power entering the feed, such as a source
+    crossing the beam or a standing wave, which a flagger would otherwise take
+    for RFI. The two halves follow the beam narrowing with frequency as a
+    bright source crosses it.
 
     Args:
         power (np.ndarray): Power divided by its median spectrum over time,
             shaped (time, frequency).
         flags (np.ndarray): True where flagged. Flagged samples are left out of
-            the medians and fits.
+            the sky power and fits.
 
     Returns:
         np.ndarray: The residual about 1, shaped (time, frequency).
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
-        sky = np.nanmedian(np.where(flags, np.nan, power), axis=1, keepdims=True)
+        masked = np.where(flags, np.nan, power)
+        sky = np.nanmedian(masked, axis=1, keepdims=True)
         # An integration flagged in every channel still needs a scale
         sky = np.where(
             np.isfinite(sky), sky, np.nanmedian(power, axis=1, keepdims=True)
         )
         ratio = power / sky
-        sky_fraction = np.broadcast_to(1 - 1 / sky, power.shape)
+        columns = [np.ones(power.shape[0])]
+        for half in np.array_split(masked, 2, axis=1):
+            # RFI only adds power, so a low percentile over channels follows the sky
+            level = np.nanpercentile(half, 25, axis=1)
+            level = np.where(np.isfinite(level), level, sky[:, 0])
+            columns.append(1 - 1 / level)
+        design = np.stack(columns, axis=1)
+        flat = np.zeros(design.shape[1])
+        flat[0] = 1
         fit = np.where(flags, np.nan, ratio)
         for _ in range(3):
             valid = np.isfinite(fit)
-            n = valid.sum(axis=0)
-            x = np.where(valid, sky_fraction, 0.0)
-            y = np.where(valid, fit, 0.0)
-            sum_x, sum_y = x.sum(axis=0), y.sum(axis=0)
-            det = n * (x * x).sum(axis=0) - sum_x**2
-            # Channels the sky barely changes keep a flat fit
-            ok = (n > 10) & (det > 1e-10 * np.maximum(n, 1) ** 2)
-            slope = np.where(
-                ok, (n * (x * y).sum(axis=0) - sum_x * sum_y) / np.where(ok, det, 1), 0
-            )
-            offset = np.where(n > 0, (sum_y - slope * sum_x) / np.maximum(n, 1), 1)
-            residual = fit - (offset + slope * sky_fraction)
-            sigma = mad_std(residual, axis=0, ignore_nan=True)
-            fit = np.where(np.abs(residual) > 5 * sigma, np.nan, fit)
-    return np.asarray(ratio - (offset + slope * sky_fraction) + 1)
+            normal = np.einsum("tf,ti,tj->fij", valid.astype(float), design, design)
+            rhs = np.einsum("tf,ti->fi", np.where(valid, fit, 0.0), design)
+            # Directions the sky barely changes along are left out of the fit
+            inverse = np.linalg.pinv(normal, rcond=1e-8, hermitian=True)
+            coefficients = np.einsum("fij,fj->fi", inverse, rhs)
+            coefficients[valid.sum(axis=0) <= 10] = flat
+            model = design @ coefficients.T
+            sigma = mad_std(fit - model, axis=0, ignore_nan=True)
+            fit = np.where(np.abs(fit - model) > 5 * sigma, np.nan, fit)
+    return np.asarray(ratio - model + 1)
 
 
 def flag_aoflagger(ds: xr.Dataset, strategy: str | Path | None = None) -> xr.Dataset:
