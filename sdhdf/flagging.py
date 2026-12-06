@@ -334,3 +334,46 @@ def flag_aoflagger(ds: xr.Dataset, strategy: str | Path | None = None) -> xr.Dat
     new = existing.copy(data=found & ~start)
     logger.info(f"AOFlagger: flagged {float(new.mean()):.1%} of samples")
     return _or_flags(ds, new)
+
+
+def _nearest_sample(
+    coord: xr.DataArray, values: xr.DataArray, default: str
+) -> np.ndarray:
+    """Index of the sample of coord each value falls in, or -1 outside all samples."""
+    centres = coord.to_numpy()
+    unit = parse_unit(values.attrs.get("units"), default)
+    values_in_coord_units = (values.to_numpy() * unit).to_value(
+        parse_unit(coord.attrs.get("units"), default)
+    )
+    half_step = np.median(np.abs(np.diff(centres))) / 2 if centres.size > 1 else np.inf
+    return np.asarray(
+        pd.Index(centres).get_indexer(
+            values_in_coord_units, method="nearest", tolerance=half_step
+        )
+    )
+
+
+def transfer_flags(flags: xr.DataArray, ds: xr.Dataset) -> xr.Dataset:
+    """Flag every sample of a dataset that overlaps a flagged sample of other data.
+
+    Carries flags found at high resolution to coarser data, such as the noise
+    diode data of the same band. A flagged sample falls in the sample of ``ds``
+    nearest to it in time and frequency, if within half a step of it.
+
+    Args:
+        flags (xr.DataArray): Flags with time and frequency dimensions.
+        ds (xr.Dataset): Dataset to flag.
+
+    Returns:
+        xr.Dataset: Dataset with updated flags.
+    """
+    flags = flags.any([d for d in flags.dims if d not in ("time", "frequency")])
+    flags = flags.transpose("time", "frequency")
+    rows = _nearest_sample(ds["time"], flags["time"], "d")
+    columns = _nearest_sample(ds["frequency"], flags["frequency"], "MHz")
+    time_index, frequency_index = np.nonzero(flags.to_numpy())
+    inside = (rows[time_index] >= 0) & (columns[frequency_index] >= 0)
+    new = xr.zeros_like(ds["time"] * ds["frequency"], dtype=bool)
+    hit = new.transpose("time", "frequency").to_numpy().copy()
+    hit[rows[time_index[inside]], columns[frequency_index[inside]]] = True
+    return _or_flags(ds, new.copy(data=hit))

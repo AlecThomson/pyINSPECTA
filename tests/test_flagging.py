@@ -231,3 +231,42 @@ def test_flag_aoflagger_needs_aoflagger(monkeypatch):
     monkeypatch.setitem(sys.modules, "aoflagger", None)
     with pytest.raises(ImportError, match=r"sdhdf\[aoflagger\]"):
         flagging.flag_aoflagger(_scan())
+
+
+def _grid(n_time, n_chan, seconds, channel_width, frequency_units="MHz"):
+    time = 60000 + (np.arange(n_time) + 0.5) * seconds / 86400
+    frequency = 1000 + (np.arange(n_chan) + 0.5) * channel_width
+    if frequency_units == "Hz":
+        frequency = frequency * 1e6
+    return xr.Dataset(
+        {"flags": (("time", "frequency"), np.zeros((n_time, n_chan), dtype=bool))},
+        coords={
+            "time": ("time", time, {"units": "d"}),
+            "frequency": ("frequency", frequency, {"units": frequency_units}),
+        },
+    )
+
+
+def test_transfer_flags_to_coarser_samples():
+    fine = _grid(40, 16, 0.25, 0.5, frequency_units="Hz")["flags"]
+    fine[5, 9] = True  # 1.375 s, 1004.75 MHz
+    fine[35, 0] = True  # 8.875 s, after the coarse data end
+    coarse = _grid(3, 4, 2.5, 2)
+    out = flagging.transfer_flags(fine, coarse)["flags"].to_numpy()
+    expected = np.zeros((3, 4), dtype=bool)
+    expected[0, 2] = True
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_flag_aoflagger_flags_diode_data(monkeypatch):
+    def flag_first_integration(ds, **_):
+        return ds.assign(flags=ds["flags"] | (ds["time"] == ds["time"].to_numpy()[0]))
+
+    monkeypatch.setattr(flagging, "flag_aoflagger", flag_first_integration)
+    sb = SDHDF.from_file(data_path("uwl_250104_134956.join.hdf")).subbands[0]
+    sb = sb.apply(lambda ds: ds.assign(flags=ds["flags"] & False))
+    after = sb.flag_aoflagger().calibrator_dataset
+    assert after is not None
+    # 10 s diode integrations: the first holds the first astronomy integration
+    np.testing.assert_array_equal(after["flags"].any("frequency"), [True, False])
+    assert bool(after["flags"].isel(time=0).all())
