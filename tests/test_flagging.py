@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import astropy.units as u
 import numpy as np
 import pandas as pd
@@ -148,3 +150,151 @@ def test_sdhdf_auto_flag_records_history():
         "sdhdf.flag_persistent_rfi",
         "sdhdf.auto_flag_rfi",
     ]
+
+
+def _scan(n_time=200, n_chan=256, seed=0, width=3.4):
+    """A scan over a source as bright as the system, crossing the beam in the middle.
+
+    A ``width`` of 3.4 integrations is a fast PEGASUS science scan, 25 a
+    calibrator cross scan. The beam narrows with frequency.
+    """
+    rng = np.random.default_rng(seed)
+    time = 60000 + np.arange(n_time) * 0.26 / 86400
+    frequency = np.linspace(1000, 1128, n_chan)
+    bandpass = 1 + 0.5 * np.sin(frequency / 7)
+    sigma = width * frequency.mean() / frequency
+    offset = np.arange(n_time)[:, None] - n_time / 2
+    source = np.exp(-0.5 * (offset / sigma) ** 2)
+    ripple = 1 + 0.05 * np.sin(2 * np.pi * frequency / 5.7)
+    power = bandpass * (1 + source * (frequency / 1000) ** -0.7 * ripple)
+    power = power * (1 + 0.002 * rng.standard_normal(power.shape))
+    power[::3, 50] *= 1.2
+    power[40:46, 120:124] *= 1.5
+    data = np.stack([100 * power, 80 * power], axis=1)[..., None]
+    flags = np.zeros((n_time, n_chan), dtype=bool)
+    flags[:, 200] = True
+    return xr.Dataset(
+        {
+            "data": (("time", "polarisation", "frequency", "bin"), data),
+            "flags": (("time", "frequency"), flags),
+        },
+        coords={
+            "time": time,
+            "polarisation": ["AA", "BB"],
+            "frequency": frequency,
+            "bin": [0],
+        },
+    )
+
+
+def test_remove_sky_power_keeps_rfi_only():
+    ds = _scan()
+    aa = ds["data"].sel(polarisation="AA", bin=0).to_numpy()
+    flags = ds["flags"].to_numpy()
+    residual = flagging.remove_sky_power(aa / np.median(aa, axis=0), flags)
+    assert residual.shape == aa.shape
+    clean = np.ones(aa.shape[1], dtype=bool)
+    clean[[50, 120, 121, 122, 123, 200]] = False
+    # The source, its changing width and the ripple are gone; the noise is 0.2%
+    assert np.std(residual[95:106, clean]) < 0.003
+    assert np.median(residual[40:46, 120:124]) > 1.3
+
+
+@pytest.mark.parametrize(("n_time", "width"), [(200, 3.4), (400, 25)])
+def test_flag_aoflagger_flags_rfi_and_keeps_source(n_time, width):
+    pytest.importorskip("aoflagger")
+    ds = _scan(n_time=n_time, width=width)
+    out = flagging.flag_aoflagger(ds)
+    flags = out["flags"].to_numpy()
+    assert out["flags"].dims == ("time", "frequency")
+    assert flags[::3, 50].all()
+    assert flags[40:46, 120:124].all()
+    assert flags[:, 200].all()
+    assert not ds["flags"].to_numpy()[:, 50].any()
+    clean = np.ones(flags.shape[1], dtype=bool)
+    clean[45:56] = clean[115:129] = clean[195:206] = False
+    source = slice(n_time // 2 - int(1.5 * width), n_time // 2 + int(1.5 * width) + 1)
+    assert flags[source, clean].mean() < 0.01
+
+
+def test_flag_aoflagger_records_history():
+    pytest.importorskip("aoflagger")
+    obs = SDHDF.from_file(data_path("uwl_250104_134956.join.hdf")).flag_aoflagger()
+    assert list(obs.history["PROCESS"].iloc[-2:]) == [
+        "sdhdf.flag_persistent_rfi",
+        "sdhdf.flag_aoflagger",
+    ]
+    assert obs.history["PROCESS_ARGUMENTS"].iloc[-1] == '{"strategy": "bundled"}'
+
+
+def test_flag_aoflagger_needs_aoflagger(monkeypatch):
+    monkeypatch.setitem(sys.modules, "aoflagger", None)
+    with pytest.raises(ImportError, match=r"sdhdf\[aoflagger\]"):
+        flagging.flag_aoflagger(_scan())
+
+
+def _grid(n_time, n_chan, seconds, channel_width, frequency_units="MHz"):
+    time = 60000 + (np.arange(n_time) + 0.5) * seconds / 86400
+    frequency = 1000 + (np.arange(n_chan) + 0.5) * channel_width
+    if frequency_units == "Hz":
+        frequency = frequency * 1e6
+    return xr.Dataset(
+        {"flags": (("time", "frequency"), np.zeros((n_time, n_chan), dtype=bool))},
+        coords={
+            "time": ("time", time, {"units": "d"}),
+            "frequency": ("frequency", frequency, {"units": frequency_units}),
+        },
+    )
+
+
+def test_transfer_flags_to_coarser_samples():
+    fine = _grid(40, 16, 0.25, 0.5, frequency_units="Hz")["flags"]
+    fine[5, 9] = True  # 1.375 s, 1004.75 MHz
+    fine[35, 0] = True  # 8.875 s, after the coarse data end
+    coarse = _grid(3, 4, 2.5, 2)
+    out = flagging.transfer_flags(fine, coarse)["flags"].to_numpy()
+    expected = np.zeros((3, 4), dtype=bool)
+    expected[0, 2] = True
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_flag_aoflagger_flags_diode_data(monkeypatch):
+    def flag_first_integration(ds, **_):
+        return ds.assign(flags=ds["flags"] | (ds["time"] == ds["time"].to_numpy()[0]))
+
+    monkeypatch.setattr(flagging, "flag_aoflagger", flag_first_integration)
+    sb = SDHDF.from_file(data_path("uwl_250104_134956.join.hdf")).subbands[0]
+    sb = sb.apply(lambda ds: ds.assign(flags=ds["flags"] & False))
+    after = sb.flag_aoflagger().calibrator_dataset
+    assert after is not None
+    # 10 s diode integrations: the first holds the first astronomy integration
+    np.testing.assert_array_equal(after["flags"].any("frequency"), [True, False])
+    assert bool(after["flags"].isel(time=0).all())
+
+
+def _diode(n_time=20, n_chan=64, seed=1):
+    rng = np.random.default_rng(seed)
+    shape = (n_time, 4, n_chan, 1)
+    off = 100 + 0.1 * rng.standard_normal(shape)
+    on = 110 + 0.1 * rng.standard_normal(shape)
+    ds = _grid(n_time, n_chan, 5, 1)
+    dims = ("time", "polarisation", "frequency", "bin")
+    return ds.assign(on=(dims, on), off=(dims, off)).assign_coords(
+        polarisation=["AA", "BB", "CR", "CI"], bin=[0]
+    )
+
+
+def test_flag_noisy_diode_channels():
+    ds = _diode()
+    rng = np.random.default_rng(2)
+    ds["on"][:, 1, 10, 0] += 5 * rng.standard_normal(20)  # steady RFI in BB
+    ds["on"][:, 2, 20, 0] += 5 * rng.standard_normal(20)  # cross products are ignored
+    ds["on"][3, 0, 30, 0] += 1000  # already flagged
+    ds["flags"][3, 30] = True
+    ds["on"][0, 0, 40, 0] += 1000  # the one sample left in a mostly flagged channel
+    ds["flags"][1:, 40] = True
+    flags = flagging.flag_noisy_diode_channels(ds)["flags"]
+    assert flags.dims == ("time", "frequency")
+    assert flags[:, 10].all()
+    assert flags[:, 40].all()
+    assert int(flags.sum()) == 20 + 1 + 20

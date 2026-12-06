@@ -50,8 +50,10 @@ dependencies = [
 ionosphere = ["spinifex >=2.0"]
 # rm-lite uses calendar versions, so pin a release
 polarisation = ["rm-lite ==2026.12.0; python_version >= '3.11'"]
+# AOFlagger is GPL-3 and has wheels for Linux x86_64 only
+aoflagger = ["aoflagger >=3.5; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 test = [
-    "sdhdf[polarisation,ionosphere]",
+    "sdhdf[polarisation,ionosphere,aoflagger]",
     "pytest >=6",
     "pytest-cov >=3",
     "nbconvert >=7.2",
@@ -92,8 +94,8 @@ Documentation = "https://pysdhdf.readthedocs.io"
 "SDHDF definition" = "https://doi.org/10.25919/q1hf-8p06"
 
 [tool.ty.analysis]
-# Only needed before Python 3.11
-allowed-unresolved-imports = ["tomli"]
+# tomli is only needed before Python 3.11, and aoflagger is compiled with no stubs
+allowed-unresolved-imports = ["tomli", "aoflagger"]
 
 [tool.mypy]
 files = ["sdhdf", "tests"]

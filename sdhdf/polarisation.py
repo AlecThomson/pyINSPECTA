@@ -50,7 +50,8 @@ def measure_xy_phase(
     The phase winds with frequency at the XY delay, so averaging channels
     first loses some correlated signal: delays of 21 and -14 ns lose 1.2% and
     0.55% across 4 MHz channels of the PEGASUS example. Measure the phase and
-    convert to Stokes before averaging in frequency.
+    convert to Stokes before averaging in frequency. Flagged diode channels
+    are filled by interpolation, with the winding taken out.
 
     Args:
         diode_counts (xr.DataArray): Diode on - off signal with ``CR`` and
@@ -69,15 +70,38 @@ def measure_xy_phase(
             f"({frequency_mhz.min():.0f}-{frequency_mhz.max():.0f} MHz here), "
             "which the XY phase does not correct: U and V mix there."
         )
-    cross = interpolate_to_frequency(
-        diode_counts.sel(polarisation=["CR", "CI"]), frequency
-    ).transpose("polarisation", "frequency")
+    cross = diode_counts.sel(polarisation="CR", drop=True) + 1j * diode_counts.sel(
+        polarisation="CI", drop=True
+    )
+    cross = cross.copy(data=_fill_cross_product(cross))
     phase: xr.DataArray = xr.apply_ufunc(
-        np.arctan2,
-        cross.sel(polarisation="CI", drop=True),
-        cross.sel(polarisation="CR", drop=True),
+        np.angle, interpolate_to_frequency(cross, frequency)
     )
     return phase.assign_attrs(units="rad")
+
+
+def _fill_cross_product(cross: xr.DataArray) -> NDArray[np.complex128]:
+    """Complex cross product with flagged channels interpolated across."""
+    values = np.asarray(cross.to_numpy(), dtype=np.complex128)
+    good = np.isfinite(values)
+    if not good.any() or values.size < 2:
+        return values
+    frequency_mhz = (
+        cross["frequency"].to_numpy()
+        * parse_unit(cross["frequency"].attrs.get("units"), "MHz")
+    ).to_value(u.MHz)
+    # The phase winds at the XY delay, too fast to interpolate across a wide
+    # gap. Neighbouring channels give the delay, which is taken out first.
+    steps = values[1:] * np.conj(values[:-1])
+    steps = steps[np.isfinite(steps)]
+    channel_width_mhz = np.median(np.diff(frequency_mhz))
+    turns_per_mhz = np.angle(steps.sum()) / (2 * np.pi * channel_width_mhz)
+    winding = np.exp(2j * np.pi * turns_per_mhz * frequency_mhz)
+    order = np.argsort(frequency_mhz)
+    known = order[good[order]]
+    unwound = np.interp(frequency_mhz, frequency_mhz[known], (values / winding)[known])
+    filled: NDArray[np.complex128] = unwound * winding
+    return filled
 
 
 def convert_to_stokes(
@@ -253,9 +277,9 @@ def measure_source_stokes(
 ) -> xr.Dataset:
     """IAU Stokes spectrum of a source from the two arms of a cross scan.
 
-    Each arm is flux calibrated, the beam is fitted to AA, BB, CR and CI, and
-    the peak is converted to Stokes parameters at the mean parallactic angle
-    of the two arms.
+    Each arm is flux calibrated and its beam width fitted across all bands.
+    The beam is fitted to AA, BB, CR and CI, and the peak is converted to
+    Stokes parameters at the mean parallactic angle of the two arms.
 
     Args:
         first (SDHDF): One arm.
@@ -280,21 +304,31 @@ def measure_source_stokes(
     if source is None:
         source = calibration.find_scanned_source(first, sky)
     duty_cycle = first.metadata.diode_duty_cycle
-    bands = []
+    calibrated = []
     for band in first.beams[0].subbands:
         solution = calibration.select_solution(solutions, band)
         arms = [band, second.find_band_covering(band)]
-        calibrated = [
-            arm.calibrate(
-                solution,
-                duty_cycle=duty_cycle,
-                diode=diode,
-            )
-            for arm in arms
-        ]
+        calibrated.append(
+            [
+                arm.calibrate(solution, duty_cycle=duty_cycle, diode=diode)
+                for arm in arms
+            ]
+        )
+    # One beam width curve across all bands of each arm
+    beams = [
+        calibration.fit_beam_shape(
+            [arms[i].astronomy_dataset for arms in calibrated], source.position
+        )
+        for i in (0, 1)
+    ]
+    bands = []
+    for band, arms in zip(first.beams[0].subbands, calibrated, strict=True):
+        solution = calibration.select_solution(solutions, band)
         fits = [
-            calibration.fit_cross_scan(arm.astronomy_dataset, source.position)
-            for arm in calibrated
+            calibration.fit_cross_scan(
+                arm.astronomy_dataset, source.position, beam=beam
+            )
+            for arm, beam in zip(arms, beams, strict=True)
         ]
         peak = calibration.measure_cross_scan_peak(*fits)
         counts = calibration.select_diode_counts(
@@ -303,7 +337,7 @@ def measure_source_stokes(
         phase = measure_xy_phase(
             solution["counts"] if counts is None else counts, peak["frequency"]
         )
-        datasets = [arm.astronomy_dataset for arm in calibrated]
+        datasets = [arm.astronomy_dataset for arm in arms]
         arm_angles = u.Quantity(
             [
                 mean_angle(angle_in_degrees(ds["PARALLACTIC_ANGLE"]).to_numpy() * u.deg)

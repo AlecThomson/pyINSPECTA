@@ -45,6 +45,10 @@ Latest version from git:
 pip install git+https://github.com/AlecThomson/pySDHDF.git
 ```
 
+Optional extras: `sdhdf[polarisation]` for RM synthesis, `sdhdf[ionosphere]` for
+ionospheric Faraday rotation, and `sdhdf[aoflagger]` for RFI flagging with
+[AOFlagger](https://gitlab.com/aroffringa/aoflagger) (GPL-3, Linux x86_64 only).
+
 ## Usage
 
 ```python
@@ -61,6 +65,9 @@ processed.write("processed.hdf")
 Processing methods return a new `SDHDF` and leave the original alone. Averaging
 takes either a number of samples (`frequency=8`) or a width with units
 (`frequency=0.5 * u.MHz`, `time=10 * u.s`).
+
+`flag_aoflagger()` flags RFI with AOFlagger after removing the sky, so sources
+crossing the beam in a scan are kept. Flag at native resolution, then average.
 
 Files of every SDHDF definition version (1.9 to 4.0) are read the same way, using
 the SDHDF 4.0 names. Files with attributes damaged by older processing software

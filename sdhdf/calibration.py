@@ -186,21 +186,123 @@ def _unflagged_weights(ds: xr.Dataset, dims: tuple[str, ...]) -> NDArray[np.floa
     )
 
 
+def _unflagged_data(ds: xr.Dataset) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Data (polarisation, frequency, time), zero where flagged, and their weights."""
+    data = np.asarray(
+        ds["data"]
+        .isel(bin=0)
+        .transpose("polarisation", "frequency", "time")
+        .to_numpy(),
+        dtype=np.float64,
+    )
+    # Data that are not finite, e.g. where a flux scale is missing, count as flagged
+    weights = _unflagged_weights(ds, ("frequency", "time"))
+    weights = np.where(np.isfinite(data).all(axis=0), weights, 0)
+    return np.where(weights > 0, data, 0), weights
+
+
+def fit_beam_shape(
+    bands: xr.Dataset | Sequence[xr.Dataset],
+    position: SkyCoord,
+    n_shape_bins: int = 16,
+) -> xr.Dataset:
+    """Fit the beam centre and width to one arm of a cross scan in frequency bins.
+
+    A Gaussian plus a linear baseline is fitted to the total power (AA + BB)
+    in ``n_shape_bins`` frequency bins of each band. Fitting all bands of an
+    arm together lets :func:`fit_cross_scan` use one beam width curve across
+    them.
+
+    Args:
+        bands (xr.Dataset | Sequence[xr.Dataset]): Astronomy dataset of one
+            band of the arm, or of several.
+        position (SkyCoord): Calibrator position.
+        n_shape_bins (int, optional): Number of frequency bins per band.
+            Defaults to 16.
+
+    Returns:
+        xr.Dataset: ``centre`` and ``fwhm`` (arcmin) of each bin that could
+        be fitted, at its mean ``frequency`` (MHz).
+
+    Raises:
+        RuntimeError: If no bin could be fitted.
+    """
+    bin_frequency, bin_centre, bin_fwhm = [], [], []
+    for ds in [bands] if isinstance(bands, xr.Dataset) else bands:
+        along, _, _ = compute_scan_offsets(ds, position)
+        data, weights = _unflagged_data(ds)
+        polarisations = list(ds["polarisation"].to_numpy())
+        total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
+        total = np.where(weights > 0, total, np.nan)
+        frequency_mhz = (ds["frequency"].to_numpy() * _frequency_unit(ds)).to_value(
+            u.MHz
+        )
+        half_length = np.ptp(along) / 2
+        for channels in np.array_split(np.arange(frequency_mhz.size), n_shape_bins):
+            # The median over channels keeps narrowband RFI out of the beam shape
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                profile = np.nanmedian(total[channels], axis=0)
+            use = np.isfinite(profile)
+            if use.sum() < 10:
+                continue
+            x, profile = along[use], profile[use]
+            baseline = np.median(profile)
+            p0 = [profile.max() - baseline, 0.0, half_length / 4, baseline, 0.0]
+            bounds = (
+                [0, -half_length / 2, 0, -np.inf, -np.inf],
+                [np.inf, half_length / 2, half_length, np.inf, np.inf],
+            )
+            try:
+                popt, _ = curve_fit(
+                    _gaussian_with_baseline, x, profile, p0=p0, bounds=bounds
+                )
+            except (RuntimeError, ValueError):
+                continue
+            bin_frequency.append(frequency_mhz[channels].mean())
+            bin_centre.append(popt[1])
+            bin_fwhm.append(popt[2])
+    if not bin_centre:
+        msg = "Could not fit the beam in any frequency bin"
+        raise RuntimeError(msg)
+    order = np.argsort(bin_frequency)
+    return xr.Dataset(
+        {
+            "centre": ("frequency", np.array(bin_centre)[order], {"units": "arcmin"}),
+            "fwhm": ("frequency", np.array(bin_fwhm)[order], {"units": "arcmin"}),
+        },
+        coords={
+            "frequency": (
+                "frequency",
+                np.array(bin_frequency)[order],
+                {"units": "MHz"},
+            )
+        },
+    )
+
+
 def fit_cross_scan(
-    ds: xr.Dataset, position: SkyCoord, n_shape_bins: int = 16
+    ds: xr.Dataset,
+    position: SkyCoord,
+    n_shape_bins: int = 16,
+    beam: xr.Dataset | None = None,
 ) -> xr.Dataset:
     """Fit a Gaussian beam plus a linear baseline to one arm of a cross scan.
 
-    The beam centre and width are fitted to the total power (AA + BB) in
-    ``n_shape_bins`` frequency bins and interpolated across the band. The
-    amplitude and baseline of each channel and polarisation are then a
+    The beam centre is the median of the :func:`fit_beam_shape` bins. The
+    beam scales roughly as 1 / frequency, so FWHM x frequency is smoothed
+    with a running median across the bins, leaving out bins far from the
+    rest, and interpolated to each channel.
+    The amplitude and baseline of each channel and polarisation are then a
     weighted linear least-squares fit.
 
     Args:
         ds (xr.Dataset): Astronomy dataset of the scan.
         position (SkyCoord): Calibrator position.
-        n_shape_bins (int, optional): Number of frequency bins for the beam
-            shape fit. Defaults to 16.
+        n_shape_bins (int, optional): See :func:`fit_beam_shape`. Defaults
+            to 16.
+        beam (xr.Dataset, optional): :func:`fit_beam_shape` result to use,
+            e.g. of all bands of the arm. Defaults to fitting this band.
 
     Returns:
         xr.Dataset: ``amplitude``, ``amplitude_error`` and the off-source
@@ -209,51 +311,27 @@ def fit_cross_scan(
         geometry is kept in the attributes.
     """
     along, across, direction = compute_scan_offsets(ds, position)
-    data = np.asarray(
-        ds["data"]
-        .isel(bin=0)
-        .transpose("polarisation", "frequency", "time")
-        .to_numpy(),
-        dtype=np.float64,
-    )
-    weights = _unflagged_weights(ds, ("frequency", "time"))
-    data = np.where(weights > 0, np.nan_to_num(data), 0)
-    polarisations = list(ds["polarisation"].to_numpy())
-    total = data[polarisations.index("AA")] + data[polarisations.index("BB")]
-
+    data, weights = _unflagged_data(ds)
+    if beam is None:
+        beam = fit_beam_shape(ds, position, n_shape_bins)
     frequency = np.asarray(ds["frequency"].to_numpy(), dtype=np.float64)
-    # The median over channels keeps narrowband RFI out of the beam shape
-    total = np.where(weights > 0, total, np.nan)
-    half_length = np.ptp(along) / 2
-    bin_centre, bin_fwhm_frequency = [], []
-    for channels in np.array_split(np.arange(frequency.size), n_shape_bins):
-        with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            profile = np.nanmedian(total[channels], axis=0)
-        use = np.isfinite(profile)
-        if use.sum() < 10:
-            continue
-        x, profile = along[use], profile[use]
-        baseline = np.median(profile)
-        p0 = [profile.max() - baseline, 0.0, half_length / 4, baseline, 0.0]
-        bounds = (
-            [0, -half_length / 2, 0, -np.inf, -np.inf],
-            [np.inf, half_length / 2, half_length, np.inf, np.inf],
-        )
-        try:
-            popt, _ = curve_fit(
-                _gaussian_with_baseline, x, profile, p0=p0, bounds=bounds
-            )
-        except (RuntimeError, ValueError):
-            continue
-        bin_centre.append(popt[1])
-        bin_fwhm_frequency.append(popt[2] * frequency[channels].mean())
-    if not bin_centre:
-        msg = "Could not fit the beam in any frequency bin"
-        raise RuntimeError(msg)
-    # The beam scales as 1 / frequency
-    centre = np.full(frequency.size, np.median(bin_centre))
-    fwhm = np.median(bin_fwhm_frequency) / frequency
+    frequency_mhz = (frequency * _frequency_unit(ds)).to_value(u.MHz)
+    bin_frequency_mhz = beam["frequency"].to_numpy()
+    bin_fwhm_frequency = beam["fwhm"].to_numpy() * bin_frequency_mhz
+    # Bins far from the rest are failed fits, e.g. from RFI. The running median
+    # over 9 bins keeps a few poor fits from moving the curve.
+    deviation = np.abs(bin_fwhm_frequency - np.median(bin_fwhm_frequency))
+    good = deviation <= 5 * np.median(deviation)
+    bin_frequency_mhz, bin_fwhm_frequency = (
+        bin_frequency_mhz[good],
+        bin_fwhm_frequency[good],
+    )
+    fwhm_frequency = [
+        np.median(bin_fwhm_frequency[max(k - 4, 0) : k + 5])
+        for k in range(bin_fwhm_frequency.size)
+    ]
+    fwhm = np.interp(frequency_mhz, bin_frequency_mhz, fwhm_frequency) / frequency_mhz
+    centre = np.full(frequency.size, float(beam["centre"].median()))
 
     # (frequency, time, 3) design matrix: beam, offset, slope
     design = np.stack(
@@ -665,6 +743,7 @@ def solve_flux_scale(
     *,
     mjd: float | None = None,
     n_shape_bins: int = 16,
+    beams: Sequence[xr.Dataset] | None = None,
     gain_elevation: bool | str | Path = True,
 ) -> xr.Dataset:
     """Flux scale (Jy per count) from a cross scan of a flux calibrator.
@@ -680,6 +759,9 @@ def solve_flux_scale(
         mjd (float, optional): Epoch for the flux model. Defaults to the
             time of the scans.
         n_shape_bins (int, optional): See :func:`fit_cross_scan`.
+        beams (Sequence[xr.Dataset], optional): :func:`fit_beam_shape`
+            result for each arm, e.g. of all their bands. Defaults to
+            fitting these bands.
         gain_elevation (bool | str | Path, optional): Correct for the dish
             gain at the calibrator's elevation, so the scale is for peak
             gain. True uses the built-in curves, a path a curve file of the
@@ -693,8 +775,8 @@ def solve_flux_scale(
     """
     scans = (first_scan, second_scan)
     arms = [
-        fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins)
-        for scan in scans
+        fit_cross_scan(scan, source.position, n_shape_bins=n_shape_bins, beam=beam)
+        for scan, beam in zip(scans, beams or (None, None), strict=True)
     ]
     peak = measure_cross_scan_peak(*arms)
     autos = ["AA", "BB"]
@@ -839,6 +921,9 @@ def solve_flux_scales(
 ) -> dict[tuple[str, str], xr.Dataset]:
     """:func:`solve_flux_scale` for every band of a cross scan.
 
+    The beam width of each arm is fitted across all bands of its beam
+    (:func:`fit_beam_shape`).
+
     Args:
         first_scan (SDHDF): One arm.
         second_scan (SDHDF): The other arm.
@@ -855,12 +940,28 @@ def solve_flux_scales(
     """
     if source is None:
         source = find_scanned_source(first_scan, sky)
+    n_shape_bins = kwargs.pop("n_shape_bins", 16)
+    beams = {
+        beam.label: [
+            fit_beam_shape(
+                [sb.astronomy_dataset for sb in scan[beam.label].subbands],
+                source.position,
+                n_shape_bins,
+            )
+            for scan in (first_scan, second_scan)
+        ]
+        for beam in first_scan.beams
+    }
     solutions = {}
     for first in first_scan.subbands:
         key = (first.beam_label, first.label)
         second = second_scan.find_band_covering(first)
         solution = solve_flux_scale(
-            first.astronomy_dataset, second.astronomy_dataset, source, **kwargs
+            first.astronomy_dataset,
+            second.astronomy_dataset,
+            source,
+            beams=beams[first.beam_label],
+            **kwargs,
         )
         if cold_sky is not None:
             calibrator = cold_sky.find_band_covering(first).calibrator_dataset
@@ -1373,7 +1474,8 @@ def measure_system_power(
     pointing. Without any overlap, the start of the observation is compared
     with the end of the previous one, which is only reliable when they are
     close in time, on the sky and in elevation. Steps already counted in
-    between are divided out.
+    between are divided out. The power is divided by the band's bandpass in
+    its first observation, so files with different flags compare fairly.
 
     A step means the gain changed (for example the attenuators were reset).
     Its size is the gain ratio, which :func:`transfer_flux_scale` uses to
@@ -1405,15 +1507,30 @@ def measure_system_power(
         key=lambda pair: float(pair[1].astronomy_dataset["time"].min()),
     )
     history: dict[tuple[str, str], list[_Earlier]] = {}
+    bandpasses: dict[tuple[str, str], xr.DataArray] = {}
     rows = []
     for obs, sb in bands:
         ds = sb.astronomy_dataset
-        data = ds["data"].isel(bin=0).where(~ds["flags"])
+        data = (
+            ds["data"]
+            .isel(bin=0)
+            .sel(polarisation=["AA", "BB"])
+            .where(~ds["flags"])
+            .compute()
+        )
+        # Files flag different channels, so each is divided by one bandpass for
+        # the band before the percentile, which then no longer depends on them.
+        # A low percentile in time keeps RFI and sources out of the bandpass.
+        key = (sb.beam_label, sb.label)
+        if key not in bandpasses:
+            bandpasses[key] = data.quantile(0.25, "time")
+        bandpass = bandpasses[key].interp(frequency=ds["frequency"])
         # RFI only adds power, so a low percentile over channels resists
         # unflagged RFI in many channels
+        power = data.quantile(0.25, "frequency")
+        relative = (data / bandpass).quantile(0.25, "frequency")
         series = {
-            pol: np.nanpercentile(data.sel(polarisation=pol).to_numpy(), 25, axis=1)
-            for pol in ("AA", "BB")
+            pol: relative.sel(polarisation=pol).to_numpy() for pol in ("AA", "BB")
         }
         pointing = _pointing(ds)
         name = obs.filename.name if obs.filename else None
@@ -1433,11 +1550,11 @@ def measure_system_power(
             "beam": sb.beam_label,
             "band": sb.label,
             "frequency": float(ds["frequency"].median()),
-            "AA": float(np.nanmedian(series["AA"])),
-            "BB": float(np.nanmedian(series["BB"])),
+            "AA": float(power.sel(polarisation="AA").median()),
+            "BB": float(power.sel(polarisation="BB").median()),
             "diode": diode_on,
         }
-        earlier = history.setdefault((sb.beam_label, sb.label), [])
+        earlier = history.setdefault(key, [])
         gain = {"AA": 1.0, "BB": 1.0}
         if earlier:
             last = earlier[-1]

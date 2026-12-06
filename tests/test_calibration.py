@@ -42,17 +42,25 @@ def _positions(east, north):
 
 
 def make_scan(
-    direction, true_offset=(0.0, 0.0), across=0.0, gain=100.0, seed=1, elevation=60.0
+    direction,
+    true_offset=(0.0, 0.0),
+    across=0.0,
+    gain=100.0,
+    seed=1,
+    elevation=60.0,
+    frequency=None,
+    fwhm=beam_fwhm_arcmin,
 ):
     """A synthetic arm through the synthetic source with AA and BB gains in counts per Jy."""
     rng = np.random.default_rng(seed)
-    frequency = np.arange(1344.25, 1472, 0.5)
+    if frequency is None:
+        frequency = np.arange(1344.25, 1472, 0.5)
     along = np.linspace(-60, 60, 400)
     direction = np.asarray(direction, dtype=float)
     normal = np.array([-direction[1], direction[0]])
     east, north = (along[:, None] * direction + across * normal).T
     ra, dec = _positions(east, north)
-    fwhm = beam_fwhm_arcmin(frequency)
+    fwhm = fwhm(frequency)
     distance_sq = (east[:, None] - true_offset[0]) ** 2 + (
         north[:, None] - true_offset[1]
     ) ** 2
@@ -127,6 +135,36 @@ def test_fit_cross_scan():
         beam_fwhm_arcmin(fit["frequency"]), rel=2e-3
     )
     assert fit["centre"].to_numpy() == pytest.approx(0, abs=0.05)
+
+
+def test_fit_leaves_non_finite_channels_unfitted():
+    scan = make_scan((1.0, 0.0))
+    scan["data"][:, :, 7] = np.nan  # e.g. a channel with no flux scale
+    fit = calibration.fit_cross_scan(scan, synthetic_source().position)
+    amplitude = fit["amplitude"].sel(polarisation="AA").to_numpy()
+    assert np.isnan(amplitude[7])
+    assert np.isfinite(np.delete(amplitude, 7)).all()
+
+
+def test_beam_width_is_one_curve_across_bands():
+    def fwhm(frequency_mhz):
+        return (19000 + 2 * (frequency_mhz - 1000)) / frequency_mhz
+
+    position = synthetic_source().position
+    bands = [
+        make_scan(
+            (1.0, 0.0), seed=k, frequency=np.arange(start, start + 128, 0.5), fwhm=fwhm
+        )
+        for k, start in enumerate((1088.25, 1216.25, 1344.25))
+    ]
+    beam = calibration.fit_beam_shape(bands, position)
+    assert beam.sizes["frequency"] == 48
+    # A failed fit at the end of the band does not move the curve
+    beam["fwhm"][0] = 0.5 * beam["fwhm"][0]
+    for band in bands:
+        fit = calibration.fit_cross_scan(band, position, beam=beam)
+        # One width per band would be up to 0.7% off at the band edges
+        np.testing.assert_allclose(fit["fwhm"], fwhm(fit["frequency"]), rtol=3e-3)
 
 
 def test_fit_ignores_flagged_rfi():
@@ -702,6 +740,28 @@ def test_system_power_from_the_diode():
     assert table["gain_step"].iloc[1]
 
 
+def test_system_power_with_different_flags():
+    # Same gain over a sloped bandpass, with the low channels flagged in b only
+    observations = [
+        _observation("a", 61061.0, 100.0, direction=(1.0, 0.0)),
+        _observation("b", 61061.01, 100.0, direction=(0.0, 1.0)),
+    ]
+    for obs in observations:
+        band = obs.subbands[0]
+        ds = band.astronomy_dataset
+        slope = xr.DataArray(
+            np.linspace(0.5, 1.5, ds.sizes["frequency"]), dims="frequency"
+        )
+        band.astronomy_dataset = ds.assign(data=ds["data"] * slope)
+    ds = observations[1].subbands[0].astronomy_dataset
+    flags = ds["flags"].copy(data=np.zeros(ds["flags"].shape, bool))
+    flags[:, : ds.sizes["frequency"] * 2 // 5] = True
+    observations[1].subbands[0].astronomy_dataset = ds.assign(flags=flags)
+    table = calibration.measure_system_power(observations)
+    assert table["AA_step"].iloc[1] == pytest.approx(1, abs=0.01)
+    assert not table["gain_step"].any()
+
+
 def test_diode_left_on_is_reported(caplog):
     on = _observation("science", 61061.0, 100.0, diode=True).subbands[0]
     off = _observation("science", 61061.0, 100.0, diode=False).subbands[0]
@@ -981,23 +1041,20 @@ def test_scan_arms_are_matched_by_frequency():
     first = _sdhdf(make_scan((1.0, 0.0)))
     second = make_scan((0.0, 1.0), seed=2)
     other = second.assign_coords(frequency=second["frequency"] + 1000)
-    relabelled = SDHDF(
-        first.metadata,
-        [
-            Beam(
-                "beam_0",
-                [
-                    SubBand("band_0", "beam_0", other),
-                    SubBand("band_1", "beam_0", second),
-                ],
-            )
-        ],
-    )
+
+    def two_bands(band_0, band_1):
+        bands = [
+            SubBand("band_0", "beam_0", band_0),
+            SubBand("band_1", "beam_0", band_1),
+        ]
+        return SDHDF(first.metadata, [Beam("beam_0", bands)])
+
+    relabelled = two_bands(other, second)
     solutions = calibration.solve_flux_scales(
         first, relabelled, synthetic_source(), cold_sky=None
     )
     expected = calibration.solve_flux_scales(
-        first, _sdhdf(second), synthetic_source(), cold_sky=None
+        first, two_bands(second, other), synthetic_source(), cold_sky=None
     )
     xr.testing.assert_identical(
         solutions[("beam_0", "band_0")], expected[("beam_0", "band_0")]
